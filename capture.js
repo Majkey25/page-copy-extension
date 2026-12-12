@@ -48,7 +48,7 @@ export function readPage(includeText = true) {
   return {pixelRatio: window.devicePixelRatio, text};
 }
 
-// Runs in Chrome's isolated world, without access to the extension's APIs.
+// Runs in Chrome's isolated world.
 export async function preparePage() {
   const position = {x: window.scrollX, y: window.scrollY};
   const style = document.createElement("style");
@@ -56,37 +56,94 @@ export async function preparePage() {
   document.documentElement.append(style);
   const deadline = Date.now() + 20_000;
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitForViewport = async () => {
+    const start = performance.now();
+    if (!document.hidden) await new Promise((resolve) => {
+      const done = () => {
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", done);
+        resolve();
+      };
+      const frame = requestAnimationFrame(done);
+      const timer = setTimeout(done, deadline - Date.now());
+      document.addEventListener("visibilitychange", done);
+    });
+    // Yield past layout for IntersectionObserver, even when a frame takes longer than the usual visit.
+    await delay(Math.max(0, 50 - (performance.now() - start)));
+  };
   const imageEvents = new AbortController();
   const warnings = [];
   try {
     // Visit the initial document once; infinite feeds must not move the finish line.
-    const width = Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0);
-    const height = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
+    const viewport = document.scrollingElement || document.documentElement;
+    const {scrollWidth: width, scrollHeight: height} = viewport;
+    let xDirection = 1;
+    let yDirection = 1;
+    if (width > viewport.clientWidth || height > viewport.clientHeight) {
+      // Body styles can reverse either axis, and the origin can round above zero at fractional zoom.
+      window.scrollTo({left: -viewport.clientWidth, top: -viewport.clientHeight, behavior: "instant"});
+      if (window.scrollX < 0) xDirection = -1;
+      if (window.scrollY < 0) yDirection = -1;
+    }
     scan:
-    for (let y = 0; ; y += Math.max(1, window.innerHeight * 0.8)) {
-      for (let x = 0; ; x += Math.max(1, window.innerWidth * 0.8)) {
+    for (let y = 0; ; y += Math.max(1, viewport.clientHeight * 0.8)) {
+      for (let x = 0; ; x += Math.max(1, viewport.clientWidth * 0.8)) {
         if (Date.now() > deadline) {
           warnings.push("Lazy loading stopped after 20 seconds. The export contains the currently loaded page; some resources may be missing.");
           break scan;
         }
-        window.scrollTo({left: x, top: y, behavior: "instant"});
-        await delay(50);
-        if (x + window.innerWidth >= width) break;
+        window.scrollTo({left: x * xDirection, top: y * yDirection, behavior: "instant"});
+        await waitForViewport();
+        if (x + viewport.clientWidth >= width) break;
       }
-      if (y + window.innerHeight >= height) break;
+      if (y + viewport.clientHeight >= height) break;
     }
+    // document.images stops at shadow boundaries. Visit each open tree once after lazy loading.
+    const resources = [document.fonts.ready];
+    const imageSources = new Set();
+    const roots = [document];
+    for (const root of roots) {
+      const elements = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+      for (let node; (node = elements.nextNode());) {
+        if (node.shadowRoot instanceof ShadowRoot) roots.push(node.shadowRoot);
+        if (!(node instanceof HTMLImageElement) || node.complete) continue;
+        imageSources.add(node.currentSrc || node.src);
+        if (!node.checkVisibility()) continue;
+        resources.push(new Promise((resolve) => {
+          node.addEventListener("load", resolve, {once: true, signal: imageEvents.signal});
+          node.addEventListener("error", resolve, {once: true, signal: imageEvents.signal});
+        }));
+      }
+    }
+    // CSS images have no element load event. Observe the page's own requests without fetching them again.
+    const waitForBackgroundImages = async () => {
+      const start = performance.now();
+      const urls = await chrome.runtime.sendMessage({target: "pending-images"});
+      if (imageEvents.signal.aborted) return;
+      if (!urls) {
+        warnings.push("Chrome could not check for loading background images. Some may be missing.");
+        return;
+      }
+      const pending = new Set(urls.filter((url) => !imageSources.has(url)));
+      if (!pending.size) return;
+      return new Promise((resolve) => {
+        const observer = new PerformanceObserver((entries) => {
+          // A previous request for the same URL does not complete this one.
+          for (const entry of entries.getEntries()) if (entry.responseEnd >= start) pending.delete(entry.name);
+          if (!pending.size) resolve();
+        });
+        imageEvents.signal.addEventListener("abort", () => observer.disconnect(), {once: true});
+        observer.observe({type: "resource", buffered: true});
+      });
+    };
+    if (globalThis.chrome?.runtime?.id) resources.push(waitForBackgroundImages());
     const loaded = await Promise.race([
-      Promise.all([
-        document.fonts.ready,
-        ...[...document.images].filter((image) => !image.complete && image.getClientRects().length > 0).map((image) => new Promise((resolve) => {
-          image.addEventListener("load", resolve, {once: true, signal: imageEvents.signal});
-          image.addEventListener("error", resolve, {once: true, signal: imageEvents.signal});
-        })),
-      ]).then(() => true),
+      Promise.all(resources).then(() => true),
       delay(3000).then(() => false),
     ]);
     if (!loaded) warnings.push("Some images or fonts are still loading. The export contains the resources available now.");
-    if (Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0) > height || Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0) > width) warnings.push("The page grew while loading. Newly added or virtualized content may be incomplete.");
+    if (viewport.scrollHeight > height || viewport.scrollWidth > width) warnings.push("The page grew while loading. Newly added or virtualized content may be incomplete.");
     window.scrollTo({left: 0, top: 0, behavior: "instant"});
     await delay(150);
     return {position, warnings};
@@ -101,6 +158,82 @@ export async function preparePage() {
 
 export function restorePage(position) {
   window.scrollTo({left: position.x, top: position.y, behavior: "instant"});
+}
+
+// Chrome can skip offscreen content-visibility: auto descendants even in a full-page screenshot.
+export function prepareScreenshot(attribute, css) {
+  // Keep the nodes in the isolated world so detached sections can also be restored.
+  const marked = new Set();
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(css);
+  const inDocument = (node) => {
+    let root = node.getRootNode();
+    while (root instanceof ShadowRoot && root.mode === "open") root = root.host.getRootNode();
+    return root === document;
+  };
+  // A component may move into another document or a closed shadow tree during capture.
+  const release = (all) => {
+    for (const node of marked) {
+      if (!all && inDocument(node)) continue;
+      if (node instanceof ShadowRoot) node.adoptedStyleSheets = node.adoptedStyleSheets.filter((style) => style !== sheet);
+      else node.removeAttribute(attribute);
+      marked.delete(node);
+    }
+  };
+  const scan = (subtrees) => {
+    const additions = new Map();
+    for (const subtree of subtrees) {
+      if (!inDocument(subtree)) continue;
+      if (subtree === document || subtree instanceof ShadowRoot) observer.observe(subtree, {subtree: true, childList: true});
+      const elements = document.createNodeIterator(subtree, NodeFilter.SHOW_ELEMENT);
+      for (let node; (node = elements.nextNode());) {
+        if (node.shadowRoot) subtrees.add(node.shadowRoot);
+        // A clone can carry our marker, and the page may have hidden a previously deferred section.
+        if (node.hasAttribute(attribute)) node.removeAttribute(attribute);
+        const computed = getComputedStyle(node);
+        if (computed.contentVisibility !== "auto" || !node.checkVisibility()) continue;
+        const contain = computed.contain;
+        let size = "";
+        if (contain.includes("inline-size")) size = "inline-size";
+        else if (contain.includes("size") || contain === "strict") size = "size";
+        additions.set(node, size);
+      }
+    }
+    // Document styles cannot reach into a component's shadow tree.
+    for (const [node, size] of additions) {
+      const root = node.getRootNode();
+      if (root instanceof ShadowRoot && !marked.has(root)) {
+        root.adoptedStyleSheets.push(sheet);
+        marked.add(root);
+      }
+      marked.add(node);
+      observer.observe(node, {attributeFilter: ["class", "style", "hidden"]});
+      node.setAttribute(attribute, size);
+    }
+  };
+  // Replacing a section between tiles need not change the document dimensions.
+  const observer = new MutationObserver((records) => {
+    const changed = new Set();
+    let removed = false;
+    for (const record of records) {
+      if (record.type === "attributes") changed.add(record.target);
+      for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) changed.add(node);
+      for (const node of record.removedNodes) if (node.nodeType === Node.ELEMENT_NODE) removed = true;
+    }
+    if (removed) release(false);
+    if (changed.size) scan(changed);
+  });
+
+  const restore = () => {
+    observer.disconnect();
+    release(true);
+    window.removeEventListener("pagehide", restore);
+    delete globalThis.restorePageCopyContent;
+  };
+  globalThis.restorePageCopyContent = restore;
+  window.addEventListener("pagehide", restore);
+  scan(new Set([document]));
+  return {pixelRatio: window.devicePixelRatio};
 }
 
 export function waitForPaint() {

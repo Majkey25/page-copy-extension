@@ -1,4 +1,4 @@
-import {capturePlan, preparePage, readPage, restorePage, screenshotFilename, waitForPaint} from "./capture.js";
+import {capturePlan, preparePage, prepareScreenshot, readPage, restorePage, screenshotFilename, waitForPaint} from "./capture.js";
 import {EXPORT_LIMIT, FORMATS, textDataUrl} from "./formats.js";
 import {readExport} from "./page-data.js";
 
@@ -22,6 +22,24 @@ async function captureCommand(target, method, params) {
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${method} timed out. The page may have navigated; try again.`)), 30_000); }),
     ]);
   } finally { clearTimeout(timer); }
+}
+
+async function prepareTab(target) {
+  // Only the main frame being prepared can ask about its own pending images.
+  const pendingImages = (message, sender, respond) => {
+    if (message.target !== "pending-images" || sender.tab?.id !== target.tabId || sender.frameId !== 0) return;
+    captureCommand(target, "Page.getResourceTree").then(({frameTree}) => {
+      const pending = frameTree.resources.filter(({type, contentSize, mimeType, failed, canceled}) =>
+        type === "Image" && contentSize === 0 && !failed && !canceled && (!mimeType || mimeType.startsWith("image/")));
+      respond(pending.map(({url}) => url));
+    }).catch(() => respond(null));
+    return true;
+  };
+  chrome.runtime.onMessage.addListener(pendingImages);
+  try {
+    const [page] = await chrome.scripting.executeScript({target, func: preparePage});
+    return page;
+  } finally { chrome.runtime.onMessage.removeListener(pendingImages); }
 }
 
 async function openOffscreen() {
@@ -53,31 +71,52 @@ async function nativeFile(target, format) {
   return {name: "page.mhtml", text: data};
 }
 
-async function captureImage(tabId, documentId, target, tiled) {
+async function captureTiles(target, pageTarget, pixelRatio, tiled) {
+  const metrics = await captureCommand(target, "Page.getLayoutMetrics");
+  const {width, height} = metrics.cssContentSize;
+  const zoom = await chrome.tabs.getZoom(target.tabId);
+  const plan = capturePlan(width, height, pixelRatio, tiled, zoom);
+  await imageCommand("start", {...plan, tiled});
+  for (const [index, tile] of plan.tiles.entries()) {
+    progress(`Capturing ${index + 1} / ${plan.tiles.length}…`);
+    // CDP restores its temporary viewport asynchronously between screenshot clips.
+    if (index) await chrome.scripting.executeScript({target: pageTarget, func: waitForPaint});
+    const shot = await captureCommand(target, "Page.captureScreenshot", {format: "png", clip: tile.clip, captureBeyondViewport: true, fromSurface: true});
+    await imageCommand("tile", {data: shot.data, destination: tile.destination, padding: Math.ceil(plan.pixelRatio / zoom)});
+  }
+  return plan;
+}
+
+async function captureImage(documentId, target, tiled) {
+  const pageTarget = {tabId: target.tabId, documentIds: [documentId]};
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) {
       progress("Page resized. Retrying capture…");
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
-    const metrics = await captureCommand(target, "Page.getLayoutMetrics");
-    const {width, height} = metrics.cssContentSize;
-    const zoom = await chrome.tabs.getZoom(tabId);
-    const [page] = await chrome.scripting.executeScript({target: {tabId, documentIds: [documentId]}, func: readPage, args: [false]});
-    if (!page?.result) throw new Error("The page changed during capture. Please try again.");
-    const plan = capturePlan(width, height, page.result.pixelRatio, tiled, zoom);
-    await imageCommand("start", {...plan, tiled});
-    for (const [index, tile] of plan.tiles.entries()) {
-      progress(`Capturing ${index + 1} / ${plan.tiles.length}…`);
-      // CDP restores its temporary viewport asynchronously between screenshot clips.
-      if (index) await chrome.scripting.executeScript({target: {tabId, documentIds: [documentId]}, func: waitForPaint});
-      const shot = await captureCommand(target, "Page.captureScreenshot", {format: "png", clip: tile.clip, captureBeyondViewport: true, fromSurface: true});
-      await imageCommand("tile", {data: shot.data, destination: tile.destination, padding: Math.ceil(plan.pixelRatio / zoom)});
+    const attribute = `data-page-copy-${crypto.randomUUID()}`;
+    // Keep auto's layout, style and paint containment without changing the page's inline styles.
+    const style = {target: pageTarget, origin: "USER", css: `
+      [${attribute}] { content-visibility: visible !important; contain: content !important; }
+      [${attribute}="size"] { contain: strict !important; }
+      [${attribute}="inline-size"] { contain: inline-size layout style paint !important; }
+    `};
+    try {
+      const [page] = await chrome.scripting.executeScript({target: pageTarget, func: prepareScreenshot, args: [attribute, style.css]});
+      if (!page?.result) throw new Error("The page changed during capture. Please try again.");
+      await chrome.scripting.insertCSS(style);
+      const plan = await captureTiles(target, pageTarget, page.result.pixelRatio, tiled);
+      const after = await captureCommand(target, "Page.getLayoutMetrics");
+      const widthAfter = Math.ceil(after.cssContentSize.width * plan.pixelRatio);
+      const heightAfter = Math.ceil(after.cssContentSize.height * plan.pixelRatio);
+      if (widthAfter === plan.width && heightAfter === plan.height) return plan;
+      if (attempt === 2 && widthAfter === plan.width && heightAfter > plan.height) return {...plan, warning: "The page kept growing. Captured the area measured at the start of the final attempt; newly added content is outside the image."};
+    } finally {
+      await Promise.all([
+        chrome.scripting.removeCSS(style),
+        chrome.scripting.executeScript({target: pageTarget, func: () => globalThis.restorePageCopyContent?.()}),
+      ]);
     }
-    const after = await captureCommand(target, "Page.getLayoutMetrics");
-    const widthAfter = Math.ceil(after.cssContentSize.width * plan.pixelRatio);
-    const heightAfter = Math.ceil(after.cssContentSize.height * plan.pixelRatio);
-    if (widthAfter === plan.width && heightAfter === plan.height) return plan;
-    if (attempt === 2 && widthAfter === plan.width && heightAfter > plan.height) return {...plan, warning: "The page kept growing. Captured the area measured at the start of the final attempt; newly added content is outside the image."};
   }
   throw new Error("The page kept changing size after 3 capture attempts. Pause live content or use text/PDF.");
 }
@@ -124,7 +163,7 @@ async function capture(tabId, action, format) {
     } catch (error) {
       throw new Error(`Cannot capture this tab. Close its DevTools and try again. ${error.message}`, {cause: error});
     }
-    const [prepared] = await chrome.scripting.executeScript({target: {tabId}, func: preparePage});
+    const prepared = await prepareTab(target);
     if (prepared?.result?.error) {
       if (!bundle) throw new Error(prepared.result.error);
       warnings.push({format: "png", reason: `${prepared.result.error} Lazy content may also be incomplete in the other formats.`});
@@ -151,7 +190,7 @@ async function capture(tabId, action, format) {
     let plan;
     try {
       if (prepared.result?.error) await imageCommand("start", {tiled: true});
-      else plan = await captureImage(tabId, documentId, target, bundle || format === "zip");
+      else plan = await captureImage(documentId, target, bundle || format === "zip");
       if (plan?.warning) warnings.push({format: "png", reason: plan.warning});
     }
     catch (error) {

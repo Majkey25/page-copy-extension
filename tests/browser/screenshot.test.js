@@ -7,7 +7,7 @@ import test, {before, after} from "node:test";
 import {chromium} from "playwright";
 import {unzipSync} from "fflate";
 import {FORMATS} from "../../formats.js";
-import {readPage} from "../../capture.js";
+import {preparePage, readPage, restorePage} from "../../capture.js";
 import {readExport} from "../../page-data.js";
 import {pathToFileURL} from "node:url";
 
@@ -100,9 +100,9 @@ async function verifyExport(context, source, bytes, format, origin, partial, fil
   }
 }
 
-async function assertNativePixels(page, outputs, tiles, tiled = false) {
+async function assertNativePixels(page, outputs, tiles, {tiled = false, hiddenShadow = false, lateImage = false} = {}) {
   assert.ok(tiles.length > 0, "Compare against the actual PNGs returned by Chrome.");
-  const mismatch = await page.evaluate(async ({outputs, tiles, tiled}) => {
+  const {mismatch, deferred, shadow, logo} = await page.evaluate(async ({outputs, tiles, tiled, lateImage}) => {
     const decode = async (url) => {
       const blob = url ? await (await fetch(url)).blob() : await (await navigator.clipboard.read())[0].getType("image/png");
       const image = await createImageBitmap(blob);
@@ -111,20 +111,33 @@ async function assertNativePixels(page, outputs, tiles, tiled = false) {
       image.close();
       return canvas.getContext("2d");
     };
+    let deferred, shadow, logo;
     for (const [index, output] of (outputs || [{x: 0, y: 0}]).entries()) {
       const actual = await decode(output.url);
+      const pixel = (x, y) => {
+        x = Math.floor(x * devicePixelRatio) - output.x;
+        y = Math.floor(y * devicePixelRatio) - output.y;
+        if (x >= 0 && y >= 0 && x < actual.canvas.width && y < actual.canvas.height) return [...actual.getImageData(x, y, 1, 1).data];
+      };
+      deferred ??= pixel(170, 4010);
+      shadow ??= pixel(110, 4050);
+      if (lateImage) logo = pixel(310, document.querySelector("footer").offsetTop + 10);
       for (const tile of tiled ? [tiles[index]] : tiles) {
         const expected = await decode(`data:image/png;base64,${tile.data}`);
         const {x, y, width, height} = tile.destination;
         const before = expected.getImageData(0, 0, width, height).data;
         const after = actual.getImageData(x - output.x, y - output.y, width, height).data;
         const difference = before.findIndex((value, index) => value !== after[index]);
-        if (difference !== -1) return {x, y, difference, expected: before[difference], actual: after[difference]};
+        if (difference !== -1) return {mismatch: {x, y, difference, expected: before[difference], actual: after[difference]}};
       }
     }
-    return null;
-  }, {outputs, tiles, tiled});
+    return {mismatch: null, deferred, shadow, logo};
+  }, {outputs, tiles, tiled, lateImage});
   assert.equal(mismatch, null, `Every captured pixel, including seams and padding edges, must survive export: ${JSON.stringify(mismatch)}`);
+  if (lateImage) assert.deepEqual(logo, [180, 20, 200, 255], "The saved PNG must include the late logo over the blue footer.");
+  assert.deepEqual(deferred, [0, 0, 255, 255], "The offscreen auto section must paint its positioned blue child and keep the red child hidden.");
+  if (hiddenShadow) assert.deepEqual(shadow, [20, 180, 40, 255], "Hiding the section and its clone must leave only the green background.");
+  else assert.deepEqual(shadow, [0, 255, 255, 255], "Nested open shadow roots must paint the cyan child and keep the red child hidden.");
 }
 
 // Toolbar popups are CDP targets, but are not exposed as Playwright pages.
@@ -194,7 +207,7 @@ async function openPopup(context, source, extensionId) {
   };
 }
 
-async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1, action = "copy", format = "png", noiseHeight = 0, closePopup = false, resize = false, headed = false, slowImage = false, slowFont = false, growOnScroll = false, nativeFailure = false, navigate = false, malformedHead = false, excessSvg = false, repeatedSvg = false}) {
+async function scenario(origin, {width = 1200, height = 9831, rtl = false, dpr = 1, zoom = 1, action = "copy", format = "png", noiseHeight = 0, closePopup = false, resize = false, replaceSection = false, headed = false, slowImage = false, lateImage = false, slowFont = false, growOnScroll = false, nativeFailure = false, navigate = false, malformedHead = false, excessSvg = false, repeatedSvg = false}) {
   let ratio = dpr * zoom;
   await mkdir(temporary, {recursive: true});
   const profile = await mkdtemp(resolve(temporary, "chromium-"));
@@ -228,9 +241,23 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
       const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
       await chrome.tabs.setZoom(tab.id, zoom);
     }, zoom);
-    await source.evaluate(({width, height, noiseHeight}) => {
+    await source.evaluate(({width, height, noiseHeight, rtl}) => {
       document.body.style.width = `${width}px`;
       document.body.style.height = `${height}px`;
+      if (rtl) {
+        document.body.dir = "rtl";
+        const lazy = document.querySelector("#lazy");
+        lazy.removeAttribute("src");
+        const observer = new IntersectionObserver(([entry]) => {
+          if (!entry.isIntersecting) return;
+          observer.disconnect();
+          lazy.src = "/lazy.svg?observed";
+        });
+        observer.observe(lazy);
+        const panel = document.querySelector("section");
+        Object.assign(panel.style, {width: "100px", height: "100px", overflow: "auto"});
+        panel.scrollTo(-20, 50);
+      }
       if (noiseHeight) {
         const canvas = document.createElement("canvas");
         canvas.width = 1200;
@@ -249,11 +276,14 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
         }
         drawing.putImageData(data, 0, 0);
       }
-      window.scrollTo({top: 1370, behavior: "instant"});
-    }, {width, height, noiseHeight});
+      window.scrollTo({left: rtl ? -400 : 0, top: 1370, behavior: "instant"});
+    }, {width, height, noiseHeight, rtl});
     assert.ok(Math.abs(await source.evaluate(() => devicePixelRatio) - ratio) < 0.001);
     ratio = await source.evaluate(() => devicePixelRatio);
     const originalScroll = await source.evaluate(() => scrollY);
+    const scrollOffsets = () => source.locator("section").evaluate((panel) => ({x: scrollX, left: panel.scrollLeft, top: panel.scrollTop}));
+    const originalOffsets = rtl ? await scrollOffsets() : null;
+    if (rtl) assert.ok(originalOffsets.x < 0 && originalOffsets.left < 0 && originalOffsets.top > 0, "Both RTL scroll areas must start away from the origin.");
     if (growOnScroll) await source.evaluate(() => window.addEventListener("scroll", () => { document.body.style.height = `${document.body.scrollHeight + 1000}px`; }));
     if (nativeFailure) await worker.evaluate(() => {
       const send = chrome.debugger.sendCommand.bind(chrome.debugger);
@@ -264,24 +294,85 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
       };
     });
     const verifyPixels = !noiseHeight && (!resize || resize === "always") && !closePopup && !navigate && ["png", "zip"].includes(format);
-    if (verifyPixels) await worker.evaluate(() => {
+    if (verifyPixels) await worker.evaluate((replaceSection) => {
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       globalThis.captureTiles = [];
-      chrome.runtime.sendMessage = (message, ...args) => {
+      chrome.runtime.sendMessage = async (message, ...args) => {
         if (message.target === "offscreen" && message.action === "start") globalThis.captureTiles = [];
         if (message.target === "offscreen" && message.action === "tile" && globalThis.captureTiles.length < 256) {
           globalThis.captureTiles.push({data: message.data, destination: message.destination});
+          if (replaceSection && globalThis.captureTiles.length === 1) {
+            const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+            await chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => {
+              const section = document.querySelector(".deferred");
+              const replacement = document.createElement("div");
+              replacement.className = section.className;
+              replacement.append(...section.children);
+              section.replaceWith(replacement);
+              globalThis.detachedSection = section;
+              const root = document.querySelector("#component").shadowRoot.firstElementChild.shadowRoot;
+              const original = root.firstElementChild;
+              const clone = original.cloneNode(true);
+              clone.style.marginTop = "-40px";
+              clone.style.contentVisibility = "hidden";
+              original.style.contentVisibility = "hidden";
+              original.after(clone);
+            }});
+          }
         }
         return send(message, ...args);
       };
-    });
+    }, replaceSection);
     let expectedScroll = originalScroll;
     if (action === "save") {
       const protocol = await context.browser().newBrowserCDPSession();
       await protocol.send("Browser.setDownloadBehavior", {behavior: "allow", downloadPath: profile});
     }
     popup = await openPopup(context, source, extensionId);
-    if (slowImage) await source.evaluate(() => {
+    // A previous request must not count as completion of the CSS image loaded during capture.
+    if (lateImage === "background" && format === "mhtml") await source.evaluate(async () => {
+      await fetch("/lazy.svg?late", {method: "HEAD", cache: "no-store"});
+    });
+    let logoRequests = 0;
+    if (lateImage) source.on("request", (request) => {
+      if (request.url() === `${origin}/lazy.svg?late`) logoRequests++;
+    });
+    if (lateImage) await source.evaluate((kind) => {
+      const host = document.createElement("div");
+      host.style.cssText = "position: absolute; left: 300px; top: 0";
+      document.querySelector("footer").append(host);
+      const inner = document.createElement("div");
+      if (kind === "shadow") host.attachShadow({mode: "open"}).append(inner);
+      const root = kind === "shadow" ? inner.attachShadow({mode: "open"}) : host;
+      const logo = new Image(40, 40);
+      const hidden = document.createElement("div");
+      hidden.style.contentVisibility = "hidden";
+      const stalled = new Image(40, 40);
+      stalled.src = "/never.svg";
+      hidden.append(stalled);
+      root.append(logo, hidden);
+      // Like a lazy loader, cancel an unfinished request when its image leaves the viewport.
+      const observer = new IntersectionObserver(([entry]) => {
+        const url = location.origin + "/lazy.svg?late";
+        if (kind === "background") {
+          if (entry.isIntersecting) host.style.backgroundImage = `url("${url}")`;
+          else if (host.style.backgroundImage) {
+            observer.disconnect();
+            if (!performance.getEntriesByName(url, "resource").some((entry) => entry.initiatorType === "css")) host.style.backgroundImage = "";
+          }
+        } else if (entry.isIntersecting) logo.src = url;
+        else if (logo.hasAttribute("src")) {
+          observer.disconnect();
+          if (!logo.complete) logo.removeAttribute("src");
+        }
+      });
+      observer.observe(logo);
+      getSelection().selectAllChildren(document.querySelector("h1"));
+    }, lateImage);
+    if (slowImage === "background") await source.evaluate(() => {
+      document.querySelector("footer").style.backgroundImage = "url(/never.svg)";
+    });
+    else if (slowImage) await source.evaluate(() => {
       const image = new Image();
       image.id = "slow";
       image.src = "/never.svg";
@@ -302,6 +393,13 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
           chrome.tabs.query({active: true, currentWindow: true}).then(([tab]) => chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => {
             document.body.style.height = (document.body.scrollHeight + ${resize === "shrink" ? -300 : 300}) + "px";
             document.body.dataset.captureGrowthCount = String(Number(document.body.dataset.captureGrowthCount || 0) + 1);
+            if (document.body.dataset.captureGrowthCount === "1") {
+              const section = document.querySelector(".deferred");
+              const replacement = document.createElement("div");
+              replacement.className = section.className;
+              replacement.append(...section.children);
+              section.replaceWith(replacement);
+            }
           }}));
         }
       }).observe(document.querySelector("#status"), {childList: true});
@@ -371,6 +469,10 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
           return item?.state === "complete" && item;
         });
         const file = await readFile(download.filename);
+        if (lateImage) {
+          assert.equal(logoRequests, 1, "The page must load the logo only once.");
+          if (format === "mhtml") assert.ok(file.includes(`Content-Location: ${origin}/lazy.svg?late`), "The offline page must include the background image.");
+        }
         // Automated Windows downloads can use the equivalent MIME extension aliases.
         const extensions = format === "html" ? [".html", ".htm"] : format === "mhtml" ? [".mhtml", ".mht"] : [`.${FORMATS[format].extension}`];
         assert.ok(extensions.some((extension) => download.filename.endsWith(extension)), download.filename);
@@ -380,7 +482,11 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
           assert.equal(file.readUInt32BE(20), expectedHeight);
           if (verifyPixels) {
             const tiles = await worker.evaluate(() => globalThis.captureTiles);
-            await assertNativePixels(source, [{x: 0, y: 0, url: `data:image/png;base64,${file.toString("base64")}`}], tiles);
+            await assertNativePixels(source, [{x: 0, y: 0, url: `data:image/png;base64,${file.toString("base64")}`}], tiles, {hiddenShadow: replaceSection, lateImage});
+            if (lateImage) {
+              assert.doesNotMatch(state.status, /images or fonts are still loading/);
+              assert.equal(await source.evaluate(() => getSelection().toString()), "Full-page capture fixture");
+            }
           }
         } else if (format === "zip") {
           const entries = unzipSync(file);
@@ -403,7 +509,7 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
           const tiles = await worker.evaluate(() => globalThis.captureTiles);
           const outputs = manifest.tiles.map(({name, x, y}) => ({x, y, url: `data:image/png;base64,${Buffer.from(entries[name]).toString("base64")}`}));
           assert.equal(outputs.length, tiles.length);
-          await assertNativePixels(source, outputs, tiles, true);
+          await assertNativePixels(source, outputs, tiles, {tiled: true});
         } else if (["md", "json", "html", "mhtml", "svg", "bundle"].includes(format)) {
           await verifyExport(context, source, file, format, origin, resize === "always" ? "resize" : slowImage ? "loading" : excessSvg ? "svg" : undefined, download.filename);
         } else if (format === "txt") {
@@ -486,6 +592,24 @@ async function scenario(origin, {width = 1200, height = 9831, dpr = 1, zoom = 1,
       }
     }
     assert.equal(await source.evaluate(() => scrollY), expectedScroll);
+    if (rtl) assert.deepEqual(await scrollOffsets(), originalOffsets);
+    if (!navigate) {
+      const section = await source.locator(".deferred").evaluate((node) => [getComputedStyle(node).contentVisibility, node.getAttributeNames()]);
+      assert.deepEqual(section, ["auto", ["class"]], "Capture must restore the section's visibility and attributes.");
+      const shadow = await source.locator("#component").evaluate((host) => {
+        const root = host.shadowRoot.firstElementChild.shadowRoot;
+        return [root.adoptedStyleSheets.length, ...[...root.children].map((node) => [getComputedStyle(node).contentVisibility, node.getAttributeNames()])];
+      });
+      assert.deepEqual(shadow, replaceSection ? [0, ["hidden", ["style"]], ["hidden", ["style"]]] : [0, ["auto", ["style"]]]);
+      if (replaceSection) {
+        const detached = await worker.evaluate(async () => {
+          const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+          const [node] = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => globalThis.detachedSection.getAttributeNames()});
+          return node.result;
+        });
+        assert.deepEqual(detached, ["class"]);
+      }
+    }
     await waitFor(async () => (await worker.evaluate(() => chrome.runtime.getContexts({contextTypes: ["OFFSCREEN_DOCUMENT"]}))).length === 0);
     await worker.evaluate(async () => {
       const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
@@ -511,7 +635,7 @@ let server;
 let origin;
 before(async () => {
   const fixture = await readFile(new URL("fixture.html", import.meta.url));
-  server = createServer((request, response) => {
+  server = createServer(async (request, response) => {
     if (request.url === "/never.svg") {
       response.writeHead(200, {"Content-Type": "image/svg+xml"});
       response.write("<svg");
@@ -522,6 +646,8 @@ before(async () => {
       response.setHeader("Content-Type", "text/css");
       response.end("h2 { color: rgb(12, 34, 56); }");
     } else if (request.url.startsWith("/lazy.svg")) {
+      // Simulate network latency within the shared three-second image and font budget.
+      if (request.url === "/lazy.svg?late" && request.method !== "HEAD") await delay(1500);
       response.setHeader("Content-Type", "image/svg+xml");
       response.end('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="rgb(180,20,200)"/></svg>');
     } else if (["/fixture", "/replacement"].includes(request.url)) {
@@ -537,6 +663,12 @@ after(() => new Promise((resolve, reject) => server.close((error) => error ? rej
 
 const scenarios = [
   ["clipboard pixels, lazy content, hidden images, and fixed header", {}],
+  ["PNG paints offscreen content-visibility auto sections and restores the page", {action: "save"}],
+  ["PNG waits for a late logo in the main document", {action: "save", lateImage: "document"}],
+  ["PNG waits for a late logo inside nested open shadow roots", {action: "save", lateImage: "shadow"}],
+  ["PNG waits for a late CSS background without reloading it", {action: "save", lateImage: "background"}],
+  ["MHTML includes a late CSS background after an earlier request for the same URL", {action: "save", format: "mhtml", lateImage: "background"}],
+  ["PNG paints a same-size replacement between tiles and restores detached sections", {action: "save", replaceSection: true}],
   ["HiDPI capture preserves the final row", {dpr: 2}],
   ["HiDPI capture preserves pixels in a headed browser", {dpr: 2, headed: process.platform === "win32"}],
   ["fractional HiDPI keeps native text pixels", {dpr: 1.25}],
@@ -557,9 +689,11 @@ const scenarios = [
   ["saved HTML blocks scripts inserted before the original head", {action: "save", format: "html", malformedHead: true}],
   ["copy current HTML code", {format: "html"}],
   ["save and reopen MHTML offline with its loaded resources", {action: "save", format: "mhtml"}],
+  ["RTL MHTML loads the far left image and restores document and nested scroll positions", {action: "save", format: "mhtml", width: 2900, rtl: true, dpr: 1.75, zoom: 0.9}],
   ["copy MHTML source text", {format: "mhtml"}],
   ["100,000-pixel finite page saves MHTML without a preparation error", {height: 100000, action: "save", format: "mhtml"}],
   ["save MHTML with a stalled image", {action: "save", format: "mhtml", slowImage: true}],
+  ["save MHTML with a stalled CSS background and a loading notice", {action: "save", format: "mhtml", slowImage: "background"}],
   ["copy MHTML with a stalled image", {format: "mhtml", slowImage: true}],
   ["MHTML finishes on a page that grows with every scroll", {action: "save", format: "mhtml", growOnScroll: true}],
   ["MHTML saves a wide document when the loading budget expires", {width: 20000, height: 20000, action: "save", format: "mhtml"}],
@@ -588,6 +722,42 @@ const scenarios = [
   ["navigation during capture never scrolls the replacement document", {navigate: true}],
 ];
 for (const [name, options] of scenarios) test(name, {timeout: 120_000}, () => scenario(origin, options));
+
+test("lazy loading visits all four corners and restores the viewport in every writing mode", async () => {
+  const browser = await chromium.launch({channel: "chromium", ignoreDefaultArgs: ["--hide-scrollbars"]});
+  try {
+    const page = await browser.newPage({viewport: {width: 800, height: 500}});
+    const state = () => page.evaluate(() => [scrollX, scrollY, document.documentElement.scrollWidth, document.documentElement.scrollHeight]);
+    for (const mode of ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"]) {
+      // Sideways text can scroll upwards even without horizontal overflow or RTL.
+      const width = mode === "sideways-lr" ? "100%" : "1200px";
+      for (const direction of ["ltr", "rtl"]) {
+        await page.setContent(`<!doctype html><style>
+          body { position: relative; margin: 0; width: ${width}; height: 900px; writing-mode: ${mode}; direction: ${direction}; }
+          div { position: absolute; width: 5px; height: 5px; }
+        </style>
+        <div style="left:0;top:0"></div><div style="right:0;top:0"></div>
+        <div style="left:0;bottom:0"></div><div style="right:0;bottom:0"></div>`);
+        await page.evaluate(() => new Promise((resolve) => {
+          window.scrollTo(-1200, -900);
+          window.scrollBy(200, 200);
+          const observer = new IntersectionObserver((entries) => {
+            for (const entry of entries) if (entry.isIntersecting) entry.target.dataset.loaded = "true";
+            resolve();
+          });
+          for (const corner of document.querySelectorAll("div")) observer.observe(corner);
+        }));
+        const original = await state();
+        if (mode === "sideways-lr" && direction === "ltr") assert.ok(original[0] === 0 && original[1] < 0);
+        const {position, warnings} = await page.evaluate(preparePage);
+        await page.evaluate(restorePage, position);
+        assert.deepEqual(await state(), original);
+        assert.deepEqual(warnings, []);
+        assert.equal(await page.locator("[data-loaded]").count(), 4, `${mode} ${direction}`);
+      }
+    }
+  } finally { await browser.close(); }
+});
 
 test("text exports exclude a hidden body or root without dropping display-contents text", async () => {
   const browser = await chromium.launch({channel: "chromium"});
