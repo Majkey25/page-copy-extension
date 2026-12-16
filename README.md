@@ -98,6 +98,21 @@ Keep the popup open until copying finishes. Close DevTools on the source tab bef
 
 ## How capture works
 
+For an infinite feed, scroll far enough to load the items you need and let the layout settle first. The final image can only cover a measured area.
+
+```mermaid
+flowchart TD
+    Tile["Measure and capture PNG tiles"] --> Stable{"Same dimensions?"}
+    Stable -->|Yes| Done["Finish the measured area"]
+    Stable -->|No| Retry{"Attempts left?"}
+    Retry -->|Yes| Tile
+    Retry -->|No| Growth{"Only grew taller?"}
+    Growth -->|Yes| Done
+    Growth -->|No| Fail["Report a layout change"]
+```
+
+[Capture code](capture.js) works with tiles. A width change can reflow every line of text, so joining regions from different widths could silently duplicate or omit content.
+
 Page Copy visits the page automatically and captures small PNG regions through Chrome's debugger API. It joins them without resampling for a single PNG, or saves them as separate lossless PNGs in an AI ZIP. Capture regions use whole device-independent points to work around Chrome's size rounding on scaled displays; only surplus right/bottom pixels are cropped. Small tiles avoid requesting a single oversized screenshot. If the document changes dimensions, the extension retries the whole capture, up to three attempts. If the page still grows vertically with the same width, it keeps the final attempt's measured area and reports that newly added content is outside the image. Shrinking pages or changing widths still fail explicitly after three attempts. It restores your scroll position and detaches the debugger after completion or failure. Cleanup continues if you close the popup.
 
 The extension uses the same rendering engine as DevTools. It cannot bypass browser restrictions or enterprise capture policies.
