@@ -181,6 +181,10 @@ See [release notes](RELEASE_NOTES.md) and [published releases](https://github.co
 
 Report installation or capture problems in [GitHub Issues](https://github.com/Majkey25/page-copy-extension/issues). Include your browser version, operating system, error message, and a public page that reproduces the problem. Do not attach private screenshots or sensitive page content.
 
+## Contributing
+
+Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR process and how to check your change.
+
 ## License
 
 [MIT](LICENSE) © Matěj Teplý / Majkey25. Popup styling is adapted from Tab Copy. Page Copy uses its own camera icon.
