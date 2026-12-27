@@ -1,3 +1,8 @@
+const crcTable = Uint32Array.from({length: 256}, (_, value) => {
+  for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  return value;
+});
+
 // ZIP stores the already-compressed PNG bytes unchanged.
 export function createArchive(files) {
   const parts = [];
@@ -7,10 +12,7 @@ export function createArchive(files) {
   for (const {name, bytes} of files) {
     const filename = new TextEncoder().encode(name);
     let crc = 0xffffffff;
-    for (const byte of bytes) {
-      crc ^= byte;
-      for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
+    for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
     crc = (crc ^ 0xffffffff) >>> 0;
     const local = new Uint8Array(30 + filename.length);
     const header = new DataView(local.buffer);
