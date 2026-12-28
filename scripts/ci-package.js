@@ -1,10 +1,11 @@
 import {appendFile, readFile} from "node:fs/promises";
 
 const packageName = "extension-package";
+const browserSteps = ["Install Chromium", "Download package", "Unpack package", "Run browser tests"];
 const jobs = new Map([
-  ["Lint, tests, and package", "Run npm run verify:package"],
-  ["Chromium (ubuntu-latest)", "Run browser tests"],
-  ["Chromium (windows-latest)", "Run browser tests"],
+  ["Lint, tests, and package", ["Verify package", "Upload package"]],
+  ["Chromium (ubuntu-latest)", browserSteps],
+  ["Chromium (windows-latest)", browserSteps],
 ]);
 
 function passed(item) {
@@ -12,12 +13,12 @@ function passed(item) {
 }
 
 // The artifact API digest covers GitHub's outer archive. Bind the tested ZIP itself to the main artifact name.
-export async function planPackage({event, ref, repository, sha, digest}, get) {
+export async function planPackage({event, ref, attempt, repository, sha, digest}, get) {
   const full = {name: packageName};
   if (event !== "push" || !/^[0-9a-f]{64}$/.test(digest)) return full;
   const name = `${packageName}-${digest}`;
   if (ref === "refs/heads/main") return {name};
-  if (!ref?.startsWith("refs/tags/v") || !/^[0-9a-f]{40}$/.test(sha)) return full;
+  if (attempt !== 1 || !/^refs\/tags\/v\d+\.\d+\.\d+$/.test(ref) || !/^[0-9a-f]{40}$/.test(sha)) return full;
 
   try {
     const runs = await get(`workflows/ci.yml/runs?event=push&branch=main&head_sha=${sha}&per_page=1`);
@@ -29,10 +30,13 @@ export async function planPackage({event, ref, repository, sha, digest}, get) {
 
     const checks = await get(`runs/${run.id}/jobs`);
     if (checks.total_count !== jobs.size || checks.jobs.length !== jobs.size) return full;
-    for (const [jobName, stepName] of jobs) {
+    for (const [jobName, requiredSteps] of jobs) {
       const job = checks.jobs.find((item) => item.name === jobName);
-      if (!job || !passed(job) || job.run_id !== run.id || job.run_attempt !== 1 || job.head_sha !== sha ||
-          !job.steps.some((step) => step.name === stepName && passed(step))) return full;
+      if (!job || !passed(job) || job.run_id !== run.id || job.run_attempt !== 1 || job.head_sha !== sha) return full;
+      for (const stepName of requiredSteps) {
+        const matches = job.steps.filter((step) => step.name === stepName);
+        if (matches.length !== 1 || !passed(matches[0])) return full;
+      }
     }
 
     const files = await get(`runs/${run.id}/artifacts`);
@@ -52,7 +56,8 @@ export async function planPackage({event, ref, repository, sha, digest}, get) {
 if (process.argv[1] === import.meta.filename) {
   const {GITHUB_EVENT_NAME: event, GITHUB_REF: ref, GITHUB_REPOSITORY: repository, GITHUB_SHA: sha} = process.env;
   const [digest] = (await readFile("dist/SHA256SUMS.txt", "utf8")).split(" ");
-  const plan = await planPackage({event, ref, repository, sha, digest}, async (path) => {
+  const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+  const plan = await planPackage({event, ref, attempt, repository, sha, digest}, async (path) => {
     const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${repository}/actions/${path}`, {
       redirect: "error", signal: AbortSignal.timeout(5000),
     });
@@ -64,5 +69,7 @@ if (process.argv[1] === import.meta.filename) {
     const url = `${process.env.GITHUB_SERVER_URL}/${repository}/actions/runs/${plan.checkedBy}`;
     await appendFile(process.env.GITHUB_STEP_SUMMARY, `Using [main browser tests](${url}) for ZIP SHA-256 \`${digest}\`.\n`);
     await appendFile(process.env.GITHUB_OUTPUT, "reuse=true\n");
+  } else if (event === "push" && ref.startsWith("refs/tags/")) {
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, "Running the full Chromium suite for this tag.\n");
   }
 }

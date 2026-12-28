@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {planPackage} from "../scripts/ci-package.js";
 
-const tag = {event: "push", ref: "refs/tags/v1.2.6", repository: "owner/repo", sha: "1".repeat(40), digest: "a".repeat(64)};
+const tag = {event: "push", ref: "refs/tags/v1.2.6", attempt: 1, repository: "owner/repo", sha: "1".repeat(40), digest: "a".repeat(64)};
 const full = {name: "extension-package"};
 const mainName = `extension-package-${tag.digest}`;
 const passed = {status: "completed", conclusion: "success"};
@@ -12,7 +12,8 @@ const run = {
 };
 const jobs = ["Lint, tests, and package", "Chromium (ubuntu-latest)", "Chromium (windows-latest)"].map((name, i) => ({
   ...passed, name, run_id: 5, run_attempt: 1, head_sha: tag.sha,
-  steps: [{...passed, name: i === 0 ? "Run npm run verify:package" : "Run browser tests"}],
+  steps: (i === 0 ? ["Verify package", "Upload package"] :
+    ["Install Chromium", "Download package", "Unpack package", "Run browser tests"]).map((name) => ({...passed, name})),
 }));
 const file = {
   name: mainName, size_in_bytes: 4096, digest: `sha256:${"f".repeat(64)}`,
@@ -33,10 +34,26 @@ test("only main pushes stamp a package and only release tags look up browser res
   let calls = 0;
   const get = () => { calls++; };
   assert.deepEqual(await planPackage({...tag, ref: "refs/heads/main"}, get), {name: mainName});
-  for (const event of ["pull_request", "workflow_dispatch"]) {
+  for (const event of ["pull_request", "workflow_dispatch", "workflow_call"]) {
     assert.deepEqual(await planPackage({...tag, event}, get), full);
   }
+  for (const ref of ["refs/heads/v1.2.6", "refs/tags/v1.2.6-rc.1", "refs/tags/release"]) {
+    assert.deepEqual(await planPackage({...tag, ref}, get), full);
+  }
+  assert.deepEqual(await planPackage({...tag, attempt: 2}, get), full);
   assert.equal(calls, 0);
+});
+
+test("each required main step must appear exactly once and succeed", async () => {
+  for (const [index, job] of jobs.entries()) {
+    for (const [position, step] of job.steps.entries()) {
+      for (const replacement of [[], [{...step, conclusion: "skipped"}], [step, step]]) {
+        const data = {run, files: [file], jobs: structuredClone(jobs)};
+        data.jobs[index].steps.splice(position, 1, ...replacement);
+        assert.deepEqual(await replay(data), full, job.name + " / " + step.name);
+      }
+    }
+  }
 });
 
 test("only a complete main run for the same ZIP can replace release browser tests", async () => {
@@ -54,7 +71,6 @@ test("only a complete main run for the same ZIP can replace release browser test
     (x) => x.run.conclusion = "failure",
     (x) => x.jobs.pop(),
     (x) => x.jobs[0].conclusion = "skipped",
-    (x) => x.jobs[1].steps[0].conclusion = "skipped",
     (x) => x.jobs[2].name = x.jobs[1].name,
     (x) => x.jobs[2].run_id++,
     (x) => x.files.push(file),
