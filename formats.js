@@ -1,8 +1,18 @@
 export const EXPORT_LIMIT = 40_000_000;
 
+export function decodeBase64(data) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(data);
+  // Chrome 120 needs the string API. Avoid an intermediate array of characters.
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
 export function textDataUrl(text, mime) {
   const bytes = new TextEncoder().encode(text);
   if (bytes.length > EXPORT_LIMIT) throw new Error("The export exceeds the browser's 40 MB transfer limit.");
+  if (bytes.toBase64) return `data:${mime};charset=utf-8;base64,${bytes.toBase64()}`;
   const parts = [];
   for (let index = 0; index < bytes.length; index += 32768) parts.push(String.fromCharCode(...bytes.subarray(index, index + 32768)));
   return `data:${mime};charset=utf-8;base64,${btoa(parts.join(""))}`;

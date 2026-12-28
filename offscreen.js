@@ -1,5 +1,5 @@
 import {createArchive} from "./archive.js";
-import {EXPORT_LIMIT} from "./formats.js";
+import {decodeBase64, EXPORT_LIMIT} from "./formats.js";
 
 let canvas;
 let context;
@@ -48,7 +48,7 @@ async function handle(message) {
   if (message.action === "file") {
     if (!files) throw new Error("No archive is being assembled.");
     const {name, text, base64} = message.file;
-    const bytes = base64 === undefined ? new TextEncoder().encode(text) : Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+    const bytes = base64 === undefined ? new TextEncoder().encode(text) : decodeBase64(base64);
     addFile(name, bytes);
     return {ok: true};
   }
