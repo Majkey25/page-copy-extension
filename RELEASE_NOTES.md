@@ -1,6 +1,6 @@
-# Page Copy 1.2.6
+# Page Copy 1.2.7
 
-- Save large text exports and add PDFs to ZIP archives with fewer temporary copies. Chrome 120 remains supported.
+- Capture pages that add nested content during a screenshot with fewer repeated style checks.
 
 For AI, use Markdown or TXT for text and the PNG tiles for small visual details. A receiving chat can still resize images. SVG export extracts inline vectors; it does not turn an arbitrary page into vectors. Offline snapshots do not reproduce servers, logins, or content that was never loaded. See the [researched format guide](https://github.com/Majkey25/page-copy-extension/blob/main/docs/export-formats.md) for comparisons and limits.
 

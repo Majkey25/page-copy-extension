@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {capturePlan, screenshotFilename} from "../capture.js";
+import {runInNewContext} from "node:vm";
+import {capturePlan, prepareScreenshot, screenshotFilename} from "../capture.js";
 
 test("tiles cover a long, wide page exactly, including its final pixel", () => {
   const plan = capturePlan(4301, 9876);
@@ -72,4 +73,59 @@ test("download names preserve Czech and cannot create directories", () => {
   assert.equal(screenshotFilename("bad\ud800", "txt"), "page-copy-bad\ufffd.txt");
   assert.ok(!screenshotFilename('../CON\\test\u0000').includes("/"));
   assert.ok(!screenshotFilename('../CON\\test\u0000').includes("\\"));
+});
+
+test("screenshot preparation scans overlapping changes once per delivery across open shadow roots", () => {
+  let deliver;
+  const reads = [];
+  class Node {
+    static ELEMENT_NODE = 1;
+    nodeType = 1;
+    constructor(name, parent) { this.name = name; this.parent = parent; }
+    get parentNode() { return this.parent ?? null; }
+    getRootNode() { return this.parent.getRootNode(); }
+    hasAttribute() { return false; }
+  }
+  class ShadowRoot {
+    mode = "open";
+    getRootNode() { return this; }
+  }
+  const document = {
+    getRootNode: () => document,
+    createNodeIterator(root) {
+      const nodes = [...trees.get(root)];
+      return {nextNode: () => nodes.shift()};
+    },
+  };
+  const host = new Node("host", document);
+  const form = new Node("form", host);
+  const child = new Node("child", form);
+  // A control named "parentNode" can mask the form's native parent.
+  Object.defineProperty(form, "parentNode", {value: child});
+  host.shadowRoot = Object.assign(new ShadowRoot(), {host});
+  const inner = new Node("inner", host.shadowRoot);
+  const light = [host, form, child];
+  const trees = new Map([
+    [document, light], [host, light], [form, [form, child]], [child, [child]], [host.shadowRoot, [inner]], [inner, [inner]],
+  ]);
+  runInNewContext(`(${prepareScreenshot})("data-page", "")`, {
+    document, ShadowRoot, Node, NodeFilter: {SHOW_ELEMENT: 1},
+    CSSStyleSheet: class { replaceSync() {} },
+    MutationObserver: class { constructor(callback) { deliver = callback; } observe() {} },
+    window: {addEventListener() {}},
+    getComputedStyle(node) { reads.push(node.name); return {contentVisibility: "visible"}; },
+  });
+  const added = (node) => ({type: "childList", addedNodes: [node], removedNodes: []});
+  assert.deepEqual(reads.splice(0).sort(), ["child", "form", "host", "inner"]);
+  const records = [added(inner), added(child), added(host)];
+  for (const batch of [records, records.toReversed()]) {
+    deliver(batch);
+    assert.deepEqual(reads.splice(0).sort(), ["child", "form", "host", "inner"]);
+  }
+  deliver([added(form), added(child)]);
+  assert.deepEqual(reads.splice(0).sort(), ["child", "form"]);
+  deliver([added(child), added(inner)]);
+  assert.deepEqual(reads.splice(0).sort(), ["child", "inner"]);
+  deliver([added(inner)]);
+  assert.deepEqual(reads, ["inner"]);
 });
