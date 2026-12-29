@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {capturePlan, screenshotFilename} from "../capture.js";
+import {runInNewContext} from "node:vm";
+import {capturePlan, prepareScreenshot, screenshotFilename} from "../capture.js";
 
 test("tiles cover a long, wide page exactly, including its final pixel", () => {
   const plan = capturePlan(4301, 9876);
@@ -72,4 +73,46 @@ test("download names preserve Czech and cannot create directories", () => {
   assert.equal(screenshotFilename("bad\ud800", "txt"), "page-copy-bad\ufffd.txt");
   assert.ok(!screenshotFilename('../CON\\test\u0000').includes("/"));
   assert.ok(!screenshotFilename('../CON\\test\u0000').includes("\\"));
+});
+
+test("screenshot preparation scans overlapping changes once per delivery across open shadow roots", () => {
+  let deliver;
+  const reads = [];
+  class ShadowRoot {
+    mode = "open";
+    getRootNode() { return this; }
+  }
+  const document = {
+    getRootNode: () => document,
+    createNodeIterator(root) {
+      const nodes = [...trees.get(root)];
+      return {nextNode: () => nodes.shift()};
+    },
+  };
+  const element = (name, parentNode) => ({
+    name, nodeType: 1, parentNode, getRootNode: () => parentNode.getRootNode(), hasAttribute: () => false,
+  });
+  const host = element("host", document);
+  const child = element("child", host);
+  host.shadowRoot = Object.assign(new ShadowRoot(), {host});
+  const inner = element("inner", host.shadowRoot);
+  const trees = new Map([
+    [document, [host, child]], [host, [host, child]], [child, [child]], [host.shadowRoot, [inner]], [inner, [inner]],
+  ]);
+  runInNewContext(`(${prepareScreenshot})("data-page", "")`, {
+    document, ShadowRoot, Node: {ELEMENT_NODE: 1}, NodeFilter: {SHOW_ELEMENT: 1},
+    CSSStyleSheet: class { replaceSync() {} },
+    MutationObserver: class { constructor(callback) { deliver = callback; } observe() {} },
+    window: {addEventListener() {}},
+    getComputedStyle(node) { reads.push(node.name); return {contentVisibility: "visible"}; },
+  });
+  const added = (node) => ({type: "childList", addedNodes: [node], removedNodes: []});
+  assert.deepEqual(reads.splice(0).sort(), ["child", "host", "inner"]);
+  const records = [added(inner), added(child), added(host)];
+  for (const batch of [records, records.toReversed()]) {
+    deliver(batch);
+    assert.deepEqual(reads.splice(0).sort(), ["child", "host", "inner"]);
+  }
+  deliver([added(inner)]);
+  assert.deepEqual(reads, ["inner"]);
 });

@@ -182,8 +182,18 @@ export function prepareScreenshot(attribute, css) {
   };
   const scan = (subtrees) => {
     const additions = new Map();
+    let lastUncoveredParent;
+    roots:
     for (const subtree of subtrees) {
       if (!inDocument(subtree)) continue;
+      // Check current ancestors, including shadow hosts, regardless of record order.
+      const parent = subtree.parentNode;
+      if (subtrees.size > 1 && parent !== lastUncoveredParent) {
+        for (let ancestor = parent; ancestor; ancestor = ancestor instanceof ShadowRoot ? ancestor.host : ancestor.parentNode) {
+          if (subtrees.has(ancestor)) continue roots;
+        }
+        lastUncoveredParent = parent;
+      }
       if (subtree === document || subtree instanceof ShadowRoot) observer.observe(subtree, {subtree: true, childList: true});
       const elements = document.createNodeIterator(subtree, NodeFilter.SHOW_ELEMENT);
       for (let node; (node = elements.nextNode());) {
