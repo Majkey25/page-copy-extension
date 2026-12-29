@@ -164,6 +164,8 @@ export function restorePage(position) {
 export function prepareScreenshot(attribute, css) {
   // Keep the nodes in the isolated world so detached sections can also be restored.
   const marked = new Set();
+  // Named form controls can mask a form's parentNode property.
+  const getParent = Object.getOwnPropertyDescriptor(Node.prototype, "parentNode").get;
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(css);
   const inDocument = (node) => {
@@ -182,17 +184,20 @@ export function prepareScreenshot(attribute, css) {
   };
   const scan = (subtrees) => {
     const additions = new Map();
-    let lastUncoveredParent;
-    roots:
+    const covered = new Map();
+    const path = [];
     for (const subtree of subtrees) {
       if (!inDocument(subtree)) continue;
-      // Check current ancestors, including shadow hosts, regardless of record order.
-      const parent = subtree.parentNode;
-      if (subtrees.size > 1 && parent !== lastUncoveredParent) {
-        for (let ancestor = parent; ancestor; ancestor = ancestor instanceof ShadowRoot ? ancestor.host : ancestor.parentNode) {
-          if (subtrees.has(ancestor)) continue roots;
+      // Reuse shared ancestor paths within this delivery, including across open shadow roots.
+      if (subtrees.size > 1) {
+        let ancestor = getParent.call(subtree);
+        while (ancestor && !subtrees.has(ancestor) && !covered.has(ancestor)) {
+          path.push(ancestor);
+          ancestor = ancestor instanceof ShadowRoot ? ancestor.host : getParent.call(ancestor);
         }
-        lastUncoveredParent = parent;
+        const skip = ancestor !== null && (subtrees.has(ancestor) || covered.get(ancestor));
+        while (path.length) covered.set(path.pop(), skip);
+        if (skip) continue;
       }
       if (subtree === document || subtree instanceof ShadowRoot) observer.observe(subtree, {subtree: true, childList: true});
       const elements = document.createNodeIterator(subtree, NodeFilter.SHOW_ELEMENT);

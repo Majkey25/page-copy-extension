@@ -78,6 +78,14 @@ test("download names preserve Czech and cannot create directories", () => {
 test("screenshot preparation scans overlapping changes once per delivery across open shadow roots", () => {
   let deliver;
   const reads = [];
+  class Node {
+    static ELEMENT_NODE = 1;
+    nodeType = 1;
+    constructor(name, parent) { this.name = name; this.parent = parent; }
+    get parentNode() { return this.parent ?? null; }
+    getRootNode() { return this.parent.getRootNode(); }
+    hasAttribute() { return false; }
+  }
   class ShadowRoot {
     mode = "open";
     getRootNode() { return this; }
@@ -89,30 +97,35 @@ test("screenshot preparation scans overlapping changes once per delivery across 
       return {nextNode: () => nodes.shift()};
     },
   };
-  const element = (name, parentNode) => ({
-    name, nodeType: 1, parentNode, getRootNode: () => parentNode.getRootNode(), hasAttribute: () => false,
-  });
-  const host = element("host", document);
-  const child = element("child", host);
+  const host = new Node("host", document);
+  const form = new Node("form", host);
+  const child = new Node("child", form);
+  // A control named "parentNode" can mask the form's native parent.
+  Object.defineProperty(form, "parentNode", {value: child});
   host.shadowRoot = Object.assign(new ShadowRoot(), {host});
-  const inner = element("inner", host.shadowRoot);
+  const inner = new Node("inner", host.shadowRoot);
+  const light = [host, form, child];
   const trees = new Map([
-    [document, [host, child]], [host, [host, child]], [child, [child]], [host.shadowRoot, [inner]], [inner, [inner]],
+    [document, light], [host, light], [form, [form, child]], [child, [child]], [host.shadowRoot, [inner]], [inner, [inner]],
   ]);
   runInNewContext(`(${prepareScreenshot})("data-page", "")`, {
-    document, ShadowRoot, Node: {ELEMENT_NODE: 1}, NodeFilter: {SHOW_ELEMENT: 1},
+    document, ShadowRoot, Node, NodeFilter: {SHOW_ELEMENT: 1},
     CSSStyleSheet: class { replaceSync() {} },
     MutationObserver: class { constructor(callback) { deliver = callback; } observe() {} },
     window: {addEventListener() {}},
     getComputedStyle(node) { reads.push(node.name); return {contentVisibility: "visible"}; },
   });
   const added = (node) => ({type: "childList", addedNodes: [node], removedNodes: []});
-  assert.deepEqual(reads.splice(0).sort(), ["child", "host", "inner"]);
+  assert.deepEqual(reads.splice(0).sort(), ["child", "form", "host", "inner"]);
   const records = [added(inner), added(child), added(host)];
   for (const batch of [records, records.toReversed()]) {
     deliver(batch);
-    assert.deepEqual(reads.splice(0).sort(), ["child", "host", "inner"]);
+    assert.deepEqual(reads.splice(0).sort(), ["child", "form", "host", "inner"]);
   }
+  deliver([added(form), added(child)]);
+  assert.deepEqual(reads.splice(0).sort(), ["child", "form"]);
+  deliver([added(child), added(inner)]);
+  assert.deepEqual(reads.splice(0).sort(), ["child", "inner"]);
   deliver([added(inner)]);
   assert.deepEqual(reads, ["inner"]);
 });
