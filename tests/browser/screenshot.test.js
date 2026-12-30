@@ -659,7 +659,9 @@ const panels = {
   nested: `${panelStyle}<body style="overflow:hidden"><form style="height:100vh;overflow:auto;margin:0"><input name="style" hidden><header></header><main id="panel" style="height:calc(100vh - 40px)"><div class="content">${marks}</div></main></form></body>`,
   neighbor: `${panelStyle}<body style="display:flex;overflow:hidden"><main id="panel" style="width:60%"><pre style="height:420px;margin:0;overflow:auto"><div style="height:700px"></div></pre><div class="content">${marks}</div></main>
     <nav style="width:40%;overflow:auto"><div style="height:1200px"></div></nav></body>`,
-  growing: `${panelStyle}<body><main id="panel" style="height:100vh"><div class="content">${marks}</div></main></body>`,
+  split: `${panelStyle}<body style="overflow:hidden"><div style="height:100vh;overflow:auto"><header></header><div style="display:flex;height:100vh">
+    <nav style="width:40%;overflow:auto"><div style="height:1200px"></div></nav><main id="panel" style="width:60%"><div class="content">${marks}</div></main></div></div></body>`,
+  growing: `${panelStyle}<body><main id="panel" style="height:100vh;overflow:var(--scroll)"><div class="content">${marks}</div></main></body>`,
   snap: `${panelStyle}<style>section { position: relative; height: 100%; } section > * { position: absolute; left: 0; width: 100px; height: 40px; }</style>
     <body><main id="panel" style="height:100vh;scroll-snap-type:y proximity;scroll-behavior:smooth;transition:all 1s"><section><i id="first"></i></section><section></section>
     <section><img id="lazy" style="top:0" loading="lazy" src="/lazy.svg?panel"></section><section><i id="last"></i></section></main></body>`,
@@ -779,7 +781,7 @@ for (const name of Object.keys(panels)) test(`PNG includes everything inside a s
     const state = () => source.evaluate(() => {
       const panel = document.querySelector("#panel") || document.querySelector("app-shell").shadowRoot.querySelector("#panel");
       const {get} = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "style");
-      const style = (node) => node.hasAttribute("style") ? get.call(node).cssText : null;
+      const style = (node) => node.hasAttribute("style") ? get.call(node).cssText.split("; ").map((value) => value.replace(/;$/, "")).sort() : null;
       const styles = [];
       for (let node = panel; node; node = node.parentElement || node.getRootNode().host) styles.push(style(node));
       return {top: panel.scrollTop, sidebar: document.querySelector("aside")?.scrollTop, scrolls: panel.scrollHeight > panel.clientHeight, styles, children: [...panel.children].map(style)};
@@ -803,7 +805,10 @@ for (const name of Object.keys(panels)) test(`PNG includes everything inside a s
         const result = await send(target, method, params);
         if (method === "Page.captureScreenshot" && !grown) {
           grown = true;
-          await chrome.scripting.executeScript({target, func: () => { document.styleSheets[0].insertRule(".content { height: 4000px !important; }"); }});
+          await chrome.scripting.executeScript({target, func: () => {
+            document.styleSheets[0].insertRule(".content { height: 4000px !important; }");
+            document.querySelector("#panel").style.setProperty("--page", "1");
+          }});
         }
         return result;
       };
@@ -843,6 +848,8 @@ for (const name of Object.keys(panels)) test(`PNG includes everything inside a s
     if (name === "deferred") Object.assign(expected, {first: 1200, lazy: 3200, last: 4160});
     // The panel grows by 1,000 px after the first tile, so the capture must start again.
     if (name === "growing") expected.last = 3960;
+    // Its own style change must survive the capture.
+    if (name === "growing") before.styles[0].unshift("--page: 1");
     // The nested code block opens before the main content.
     if (name === "neighbor") for (const mark of ["first", "lazy", "last"]) expected[mark] += 280;
     // Four sections stay one screen tall. The debugger banner shortens that screen during capture.
