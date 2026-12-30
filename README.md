@@ -40,6 +40,7 @@
 - Copy or save Markdown, structured JSON, current DOM HTML, TXT, MHTML source, and native SVG markup.
 - Save PNG, overlapping PNG tiles with text in a ZIP, or a selectable PDF.
 - Hover, focus, or click **i** beside the format selector for its best use and limitations.
+- Capture apps that keep the page still and scroll their main panel instead.
 - Automatically visit the page to trigger lazy-loaded images.
 - Restore the original scroll position after capture, including on errors.
 - Use the minimal black and white interface from [Tab Copy](https://github.com/Majkey25/tab-copy-extension).
@@ -111,6 +112,8 @@ flowchart TD
     Growth -->|No| Fail["Report a layout change"]
 ```
 
+Many web apps keep the document one screen tall and scroll their main panel. If the document itself scrolls by less than half a screen, Page Copy finds the largest visible scrolling panel that covers at least a third of the window. It grows that panel to its full height, up to 100,000 CSS pixels, while it takes the screenshot. Then it restores the panel's styles and scroll position. HTML, MHTML, PDF, and other formats keep the original layout.
+
 [Capture code](capture.js) works with tiles. A width change can reflow every line of text, so joining regions from different widths could silently duplicate or omit content.
 
 Page Copy visits the page automatically and captures small PNG regions through Chrome's debugger API. It joins them without resampling for a single PNG, or saves them as separate lossless PNGs in an AI ZIP. Capture regions use whole device-independent points to work around Chrome's size rounding on scaled displays; only surplus right/bottom pixels are cropped. Small tiles avoid requesting a single oversized screenshot. If the document changes dimensions, the extension retries the whole capture, up to three attempts. If the page still grows vertically with the same width, it keeps the final attempt's measured area and reports that newly added content is outside the image. Shrinking pages or changing widths still fail explicitly after three attempts. It restores your scroll position and detaches the debugger after completion or failure. Cleanup continues if you close the popup.
@@ -132,7 +135,7 @@ Images retain the original device pixels at the current page zoom. Large pages a
 | Structured page data | Up to 100,000 DOM elements and 8 MB UTF-8, shared across text representations in a complete ZIP. Failed formats are omitted with reasons. |
 | Inline SVGs | Up to 128 unique root SVG graphics after sanitization; identical icons are included once. |
 
-Only the main document's scrollable area is captured. Independently scrolling panels, virtualized lists, infinite feeds, protected video, PDFs, browser pages, and restricted sites cannot be guaranteed as complete screenshots. Animations and video remain live during capture. The browser must remain responsive for page preparation and scroll restoration.
+Screenshots include the main document's scrollable area, or the main scrolling panel when the document does not scroll. A PDF of such a page can still contain only the visible part. Sidebars and other smaller scrolling panels, embedded frames, virtualized lists, infinite feeds, protected video, PDFs, browser pages, and restricted sites cannot be guaranteed as complete screenshots. Animations and video remain live during capture. The browser must remain responsive for page preparation and scroll restoration.
 
 ## Privacy and permissions
 
@@ -171,7 +174,7 @@ The camera icon has a vector source at `icons/icon.svg`. After editing it, run `
 
 [CI](https://github.com/Majkey25/page-copy-extension/actions/workflows/ci.yml) runs on pull requests and pushes to `main`. It checks ESLint, JavaScript syntax, unit tests, dependency vulnerabilities, archive contents, source bytes, and checksums. Real Chromium tests run on Linux and Windows.
 
-Browser checks compare exported pixels directly with Chrome's captured PNG tiles, including small text, seams, and final rows. They cover lazy content, hidden images and text, fixed headers, native HiDPI and fractional display scales, page zoom, a 50,000-pixel-tall page, resize retries, text copying, all save formats, horizontal overflow, Save as above 2 MB, oversized PNG errors, and cleanup after closing the popup. Tests disable Playwright viewport emulation so it does not share display controls with the extension's CDP captures. Windows also tests headed HiDPI PNG and PDF workflows. Automation bypasses the native OS file picker when verifying downloads. CI retains failing fixture PNGs and raw capture tiles for seven days. Manual CI runs accept a `browser_test_name` pattern for diagnosis. Pull requests and pushes to `main` always run the full suite.
+Browser checks compare exported pixels directly with Chrome's captured PNG tiles, including small text, seams, and final rows. They cover pages with scrolling panels, lazy content, hidden images and text, fixed headers, native HiDPI and fractional display scales, page zoom, a 50,000-pixel-tall page, resize retries, text copying, all save formats, horizontal overflow, Save as above 2 MB, oversized PNG errors, and cleanup after closing the popup. Tests disable Playwright viewport emulation so it does not share display controls with the extension's CDP captures. Windows also tests headed HiDPI PNG and PDF workflows. Automation bypasses the native OS file picker when verifying downloads. CI retains failing fixture PNGs and raw capture tiles for seven days. Manual CI runs accept a `browser_test_name` pattern for diagnosis. Pull requests and pushes to `main` always run the full suite.
 
 Push a stable tag matching `manifest.json` and `package.json`, such as `v1.0.0`, to run the release workflow. Wait for the push to `main` to pass first to avoid repeating browser tests. The tag always rebuilds and verifies the ZIP on Linux and checks the package on both operating systems.
 

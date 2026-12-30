@@ -48,6 +48,102 @@ export function readPage(includeText = true) {
   return {pixelRatio: window.devicePixelRatio, text};
 }
 
+// Many apps keep the document one screen tall and scroll an inner panel. Grow that panel so the document contains all of it.
+export function expandPanel(maxHeight) {
+  const root = document.scrollingElement || document.documentElement;
+  const hidden = (node) => node.scrollHeight - node.clientHeight;
+  // A document that scrolls on its own already exposes its content.
+  if (hidden(root) > root.clientHeight / 2) return;
+  const scrolls = (node) => ["auto", "scroll"].includes(getComputedStyle(node).overflowY);
+  const path = (node) => {
+    const nodes = [];
+    while (node instanceof Element && node !== document.documentElement) {
+      nodes.push(node);
+      node = node.assignedSlot || (node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentNode);
+    }
+    return nodes;
+  };
+  let panel;
+  let panelArea = 0;
+  const roots = [document];
+  for (const tree of roots) {
+    const elements = document.createNodeIterator(tree, NodeFilter.SHOW_ELEMENT);
+    for (let node; (node = elements.nextNode());) {
+      if (node.shadowRoot instanceof ShadowRoot) roots.push(node.shadowRoot);
+      if (node === root || node === document.documentElement || hidden(node) <= 1 || !scrolls(node)) continue;
+      const box = node.getBoundingClientRect();
+      const area = Math.max(0, Math.min(box.right, innerWidth) - Math.max(box.left, 0)) * Math.max(0, Math.min(box.bottom, innerHeight) - Math.max(box.top, 0));
+      // Sidebars and widgets stay as they are. Fully transparent menus can cover the screen.
+      if (area < innerWidth * innerHeight / 3 || !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+      // Growing the innermost panel also grows the panels around it.
+      if (panel && (path(panel).includes(node) || (area <= panelArea && !path(node).includes(panel)))) continue;
+      panel = node;
+      panelArea = area;
+    }
+  }
+  if (!panel) return;
+
+  const chain = path(panel);
+  const scrollers = new Map(chain.filter(scrolls).map((node) => [node, {left: node.scrollLeft, top: node.scrollTop}]));
+  const changes = new Map();
+  const set = (node, styles) => {
+    if (!changes.has(node)) changes.set(node, {attribute: node.hasAttribute("style"), styles: new Map()});
+    const saved = changes.get(node).styles;
+    for (const [name, value] of Object.entries(styles)) {
+      if (!saved.has(name)) saved.set(name, [node.style.getPropertyValue(name), node.style.getPropertyPriority(name)]);
+      node.style.setProperty(name, value, "important");
+    }
+  };
+  const undo = () => {
+    for (const [node, {attribute, styles}] of changes) {
+      for (const [name, [value, priority]] of styles) node.style.setProperty(name, value, priority);
+      if (!attribute && node.getAttribute("style") === "") node.removeAttribute("style");
+    }
+    changes.clear();
+  };
+  // Measure again after lazy or deferred content changes size. Returns whether content is still cut off.
+  const fit = () => {
+    undo();
+    for (const node of chain) {
+      set(node, {"transition-property": "none"});
+      if (scrollers.has(node)) set(node, {"overflow-y": "hidden"});
+    }
+    // Chrome hides scrollbars while it captures. A new document scrollbar would change the width between tiles.
+    const html = document.documentElement;
+    if (getComputedStyle(html).overflowY !== "visible" || !document.body || getComputedStyle(document.body).overflowY === "visible") set(html, {"overflow-y": "hidden"});
+    const before = chain.map(hidden);
+    const children = [...panel.children].flatMap((node) => node instanceof HTMLSlotElement ? node.assignedElements({flatten: true}) : node)
+      .filter((node) => node.style).map((node) => [node, getComputedStyle(node).height]);
+    for (const [index, node] of chain.entries()) {
+      // Fixed panels neither extend the document nor move with it.
+      if (getComputedStyle(node).position === "fixed") {
+        const box = node.getBoundingClientRect();
+        set(node, {position: "absolute", isolation: "isolate", width: getComputedStyle(node).width, height: getComputedStyle(node).height, top: "0px", left: "0px", right: "auto", bottom: "auto"});
+        const moved = node.getBoundingClientRect();
+        set(node, {top: `${box.top - moved.top - window.scrollY}px`, left: `${box.left - moved.left - window.scrollX}px`});
+      }
+      const growth = Math.min(hidden(node) - (scrollers.has(node) ? 0 : before[index]), maxHeight - node.clientHeight);
+      if (growth <= 0) continue;
+      const height = `${parseFloat(getComputedStyle(node).height) + growth}px`;
+      set(node, {height, "min-height": height, "max-height": "none"});
+      // Full-height sections must keep the height of one screen instead of growing with the panel.
+      if (node === panel) for (const [child, size] of children) {
+        if (getComputedStyle(child).height !== size) set(child, {"transition-property": "none", height: size, "min-height": size, "max-height": size});
+      }
+    }
+    return hidden(panel) > 1;
+  };
+  const restore = () => {
+    undo();
+    for (const [node, position] of scrollers) node.scrollTo({...position, behavior: "instant"});
+    window.removeEventListener("pagehide", restore);
+    delete globalThis.pageCopyPanel;
+  };
+  globalThis.pageCopyPanel = {fit, restore};
+  window.addEventListener("pagehide", restore);
+  fit();
+}
+
 // Runs in Chrome's isolated world.
 export async function preparePage() {
   const position = {x: window.scrollX, y: window.scrollY};
@@ -143,7 +239,8 @@ export async function preparePage() {
       delay(3000).then(() => false),
     ]);
     if (!loaded) warnings.push("Some images or fonts are still loading. The export contains the resources available now.");
-    if (viewport.scrollHeight > height || viewport.scrollWidth > width) warnings.push("The page grew while loading. Newly added or virtualized content may be incomplete.");
+    const clipped = globalThis.pageCopyPanel?.fit();
+    if (clipped || viewport.scrollHeight > height || viewport.scrollWidth > width) warnings.push("The page grew while loading. Newly added or virtualized content may be incomplete.");
     window.scrollTo({left: 0, top: 0, behavior: "instant"});
     await delay(150);
     return {position, warnings};

@@ -1,6 +1,9 @@
-import {capturePlan, preparePage, prepareScreenshot, readPage, restorePage, screenshotFilename, waitForPaint} from "./capture.js";
+import {capturePlan, expandPanel, preparePage, prepareScreenshot, readPage, restorePage, screenshotFilename, waitForPaint} from "./capture.js";
 import {EXPORT_LIMIT, FORMATS, textDataUrl} from "./formats.js";
 import {readExport} from "./page-data.js";
+
+// Growing a virtualized list without a limit can render every row it has.
+const MAX_PANEL_HEIGHT = 100_000;
 
 let busy = false;
 
@@ -37,6 +40,7 @@ async function prepareTab(target) {
   };
   chrome.runtime.onMessage.addListener(pendingImages);
   try {
+    await chrome.scripting.executeScript({target, func: expandPanel, args: [MAX_PANEL_HEIGHT]});
     const [page] = await chrome.scripting.executeScript({target, func: preparePage});
     return page;
   } finally { chrome.runtime.onMessage.removeListener(pendingImages); }
@@ -69,6 +73,10 @@ async function nativeFile(target, format) {
   const {data} = await captureCommand(target, "Page.captureSnapshot", {format: "mhtml"});
   if (new TextEncoder().encode(data).length > EXPORT_LIMIT) throw new Error("The MHTML exceeds the browser's transfer limit. Export a smaller page.");
   return {name: "page.mhtml", text: data};
+}
+
+async function restorePanel({tabId}) {
+  await chrome.scripting.executeScript({target: {tabId}, func: () => globalThis.pageCopyPanel?.restore()});
 }
 
 async function captureTiles(target, pageTarget, pixelRatio, tiled) {
@@ -105,6 +113,7 @@ async function captureImage(documentId, target, tiled) {
       const [page] = await chrome.scripting.executeScript({target: pageTarget, func: prepareScreenshot, args: [attribute, style.css]});
       if (!page?.result) throw new Error("The page changed during capture. Please try again.");
       await chrome.scripting.insertCSS(style);
+      await chrome.scripting.executeScript({target: pageTarget, func: () => { globalThis.pageCopyPanel?.fit(); }});
       const plan = await captureTiles(target, pageTarget, page.result.pixelRatio, tiled);
       const after = await captureCommand(target, "Page.getLayoutMetrics");
       const widthAfter = Math.ceil(after.cssContentSize.width * plan.pixelRatio);
@@ -177,6 +186,7 @@ async function capture(tabId, action, format) {
       if (!page?.result) throw new Error("The page changed during export. Please try again.");
     };
     if (["pdf", "mhtml"].includes(format)) {
+      await restorePanel(target);
       const file = await nativeFile(target, format);
       await verifyDocument();
       if (action === "copy") {
@@ -199,6 +209,8 @@ async function capture(tabId, action, format) {
       await imageCommand("start", {tiled: true});
     }
     if (bundle) {
+      // The other formats describe the page as the user sees it.
+      await restorePanel(target);
       try {
         const page = await pageFiles(tabId, "bundle", documentId);
         warnings.push(...page.warnings);
@@ -224,6 +236,10 @@ async function capture(tabId, action, format) {
     });
     return action === "save" ? save(dataUrl) : {ok: true, dataUrl, warnings};
   } finally {
+    if (attached) {
+      try { await restorePanel(target); }
+      catch (error) { console.warn("Could not restore the scrolling panel:", error.message); }
+    }
     if (position && documentId) {
       try { await chrome.scripting.executeScript({target: {tabId, documentIds: [documentId]}, func: restorePage, args: [position]}); }
       catch (error) { console.warn("Could not restore page position:", error.message); }

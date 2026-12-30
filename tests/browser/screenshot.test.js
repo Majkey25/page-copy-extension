@@ -631,6 +631,39 @@ async function scenario(origin, {width = 1200, height = 9831, rtl = false, dpr =
   }
 }
 
+// Each page scrolls a panel while its document stays one screen tall. Marks span the panel's 3,000 px of content.
+// The document page scrolls normally, so its small panel must stay closed.
+const marks = '<i id="first"></i><img id="lazy" loading="lazy" src="/lazy.svg?panel"><i id="last"></i>';
+const panelStyle = `<!doctype html><meta charset="utf-8"><title>Panel</title><style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  aside { width: 200px; background: rgb(240, 200, 40); }
+  header, footer { height: 60px; flex: none; background: rgb(220, 30, 30); }
+  #panel { overflow-y: auto; background: rgb(250, 250, 250); }
+  .content { position: relative; height: 3000px; }
+  .content > * { position: absolute; left: 0; width: 100px; height: 40px; }
+  #first { top: 0; background: rgb(20, 180, 40); }
+  #lazy { top: 2000px; }
+  #last { bottom: 0; background: rgb(20, 60, 210); }
+</style>`;
+const panels = {
+  flex: `${panelStyle}<body style="display:flex;overflow:hidden"><aside></aside><div style="flex:1;display:flex;flex-direction:column;min-height:0">
+    <header></header><main id="panel" style="flex:1 1 0;min-height:0"><div class="content">${marks}</div></main><footer></footer></div></body>`,
+  grid: `${panelStyle}<body style="overflow:hidden"><div style="height:100vh;display:grid;grid-template:60px minmax(0,1fr) / 200px 1fr"><header style="grid-column:1/3"></header>
+    <aside style="overflow:auto"><div style="height:5000px"></div></aside><main id="panel"><div class="content">${marks}</div></main></div></body>`,
+  fixed: `${panelStyle}<body style="position:relative;margin:20px"><div style="position:fixed;inset:0;display:flex"><main id="panel" style="flex:1"><div class="content">${marks}</div></main></div></body>`,
+  body: `${panelStyle}<style>html { overflow: hidden; } body { overflow: auto; }</style><body id="panel"><div class="content">${marks}</div></body>`,
+  quirks: `${panelStyle.replace("<!doctype html>", "")}<body style="overflow:hidden"><main id="panel" style="height:100%"><div class="content">${marks}</div></main></body>`,
+  document: `${panelStyle}<body style="height:auto"><div class="content">${marks}</div><div id="panel" style="height:100px"><div style="height:5000px"></div></div></body>`,
+  nested: `${panelStyle}<body style="overflow:hidden"><div id="outer" style="height:100vh;overflow:auto"><header></header><main id="panel" style="height:calc(100vh - 40px)"><div class="content">${marks}</div></main></div></body>`,
+  snap: `${panelStyle}<style>section { position: relative; height: 100%; } section > * { position: absolute; left: 0; width: 100px; height: 40px; }</style>
+    <body><main id="panel" style="height:100vh;scroll-snap-type:y proximity;scroll-behavior:smooth;transition:all 1s"><section><i id="first"></i></section><section></section>
+    <section><img id="lazy" style="top:0" loading="lazy" src="/lazy.svg?panel"></section><section><i id="last"></i></section></main></body>`,
+  shadow: `${panelStyle}<body style="overflow:hidden"><app-shell><template shadowrootmode="open"><div id="panel" style="height:100vh;overflow-y:auto"><slot></slot></div></template><div class="content">${marks}</div></app-shell></body>`,
+  deferred: `${panelStyle}<body><main id="panel" style="height:100vh"><div style="content-visibility:auto;contain-intrinsic-height:50px"><div style="height:700px"></div></div>
+    <div style="content-visibility:auto;contain-intrinsic-height:4000px"><div style="height:500px"></div></div><div class="content">${marks}</div></main></body>`,
+};
+
 let server;
 let origin;
 before(async () => {
@@ -653,6 +686,9 @@ before(async () => {
     } else if (["/fixture", "/replacement"].includes(request.url)) {
       response.setHeader("Content-Type", "text/html; charset=utf-8");
       response.end(fixture);
+    } else if (Object.hasOwn(panels, request.url.slice("/panel/".length))) {
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      response.end(panels[request.url.slice("/panel/".length)]);
     } else { response.writeHead(404); response.end(); }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -722,6 +758,85 @@ const scenarios = [
   ["navigation during capture never scrolls the replacement document", {navigate: true}],
 ];
 for (const [name, options] of scenarios) test(name, {timeout: 120_000}, () => scenario(origin, options));
+
+for (const name of Object.keys(panels)) test(`PNG includes everything inside a scrolling panel (${name}) and restores it`, {timeout: 120_000}, async () => {
+  await mkdir(temporary, {recursive: true});
+  const profile = await mkdtemp(resolve(temporary, "chromium-"));
+  let context;
+  let popup;
+  try {
+    context = await chromium.launchPersistentContext(profile, {
+      channel: "chromium", headless: true, viewport: null, ignoreDefaultArgs: ["--hide-scrollbars"],
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "--force-device-scale-factor=1", "--window-size=1200,800", "--enable-unsafe-extension-debugging"],
+    });
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+    const source = context.pages()[0];
+    await source.goto(`${origin}/panel/${name}`);
+    const state = () => source.evaluate(() => {
+      const panel = document.querySelector("#panel") || document.querySelector("app-shell").shadowRoot.querySelector("#panel");
+      const styles = [];
+      for (let node = panel; node; node = node.parentElement || node.getRootNode().host) styles.push(node.hasAttribute("style") && node.style.cssText);
+      return {top: panel.scrollTop, scrolls: panel.scrollHeight > panel.clientHeight, styles, children: [...panel.children].map((node) => node.hasAttribute("style") && node.style.cssText)};
+    });
+    // Read where every mark appears when the user scrolls to it.
+    const expected = await source.evaluate(async () => {
+      const panel = document.querySelector("#panel") || document.querySelector("app-shell").shadowRoot.querySelector("#panel");
+      const offset = (id) => document.getElementById(id).getBoundingClientRect().top;
+      const start = offset("first");
+      const result = {first: start, lazy: offset("lazy"), last: offset("last"), left: document.getElementById("first").getBoundingClientRect().left};
+      panel.scrollTo({top: 300, behavior: "instant"});
+      return result;
+    });
+    const before = await state();
+    popup = await openPopup(context, source, worker.url().split("/")[2]);
+    if (name === "flex") {
+      const protocol = await context.browser().newBrowserCDPSession();
+      await protocol.send("Browser.setDownloadBehavior", {behavior: "allow", downloadPath: profile});
+      await popup.evaluate('document.querySelector("#save-format").value = "bundle"; document.querySelector("#save-format").dispatchEvent(new Event("change"))');
+      await popup.click("save");
+      const download = await waitFor(async () => (await worker.evaluate(() => chrome.downloads.search({state: "complete"})))[0]);
+      const entries = unzipSync(await readFile(download.filename));
+      const read = (name) => new TextDecoder().decode(entries[name]);
+      assert.equal(JSON.parse(read("tiles.json")).height, 3120);
+      assert.doesNotMatch(read("page.html"), /!important/, "The archived HTML must not contain temporary capture styles.");
+      assert.deepEqual(await state(), before);
+      await waitFor(() => popup.evaluate('!document.querySelector("#save-button").disabled'));
+      await popup.evaluate('document.querySelector("#save-format").value = "png"; document.querySelector("#save-format").dispatchEvent(new Event("change"))');
+    }
+    await popup.click("copy");
+    const status = await waitFor(() => popup.evaluate('!document.querySelector("#save-button").disabled && document.querySelector("#status").textContent'));
+    assert.match(status, /^Copied/);
+    await context.grantPermissions(["clipboard-read"], {origin});
+    await source.bringToFront();
+    const image = await source.evaluate(async () => {
+      const bitmap = await createImageBitmap(await (await navigator.clipboard.read())[0].getType("image/png"));
+      const drawing = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+      drawing.drawImage(bitmap, 0, 0);
+      const find = (color, x) => {
+        const {data} = drawing.getImageData(x, 0, 1, bitmap.height);
+        for (let y = 0; y < bitmap.height; y++) if (color.every((value, index) => data[y * 4 + index] === value)) return y;
+      };
+      const x = document.getElementById("first").getBoundingClientRect().left + 10;
+      return {width: bitmap.width, height: bitmap.height, first: find([20, 180, 40], x), lazy: find([180, 20, 200], x), last: find([20, 60, 210], x)};
+    });
+    // Deferred sections reach their real size only while they are captured.
+    if (name === "deferred") Object.assign(expected, {first: 1200, lazy: 3200, last: 4160});
+    // Four sections stay one screen tall. The debugger banner shortens that screen during capture.
+    if (name === "snap") {
+      assert.ok(image.height > 4 * 600 && image.height < 4 * 800, JSON.stringify(image));
+      Object.assign(expected, {lazy: image.height / 2, last: image.height - 40});
+    }
+    assert.deepEqual([image.first, image.lazy, image.last], [expected.first, expected.lazy, expected.last], JSON.stringify({image, expected, status}));
+    assert.ok(image.height - image.last <= 200, `No blank area may follow the content: ${JSON.stringify({image, expected})}`);
+    assert.deepEqual(await state(), before, "Capture must restore the panel's position and styles.");
+    assert.doesNotMatch(status, /grew/);
+    assert.deepEqual(popup.errors, []);
+  } finally {
+    popup?.dispose();
+    await context?.close();
+    await rm(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+  }
+});
 
 test("lazy loading visits all four corners and restores the viewport in every writing mode", async () => {
   const browser = await chromium.launch({channel: "chromium", ignoreDefaultArgs: ["--hide-scrollbars"]});
