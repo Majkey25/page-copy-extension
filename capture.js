@@ -53,57 +53,81 @@ export function expandPanel(maxHeight) {
   const root = document.scrollingElement || document.documentElement;
   const hidden = (node) => node.scrollHeight - node.clientHeight;
   // A document that scrolls on its own already exposes its content.
-  if (hidden(root) > root.clientHeight / 2) return;
+  if (hidden(root) > root.clientHeight / 4) return;
+  // Named form controls can mask a form's own properties.
+  const native = (prototype, name) => {
+    const {get} = Object.getOwnPropertyDescriptor(prototype, name);
+    return (node) => get.call(node);
+  };
+  const parentOf = native(Node.prototype, "parentNode");
+  const childrenOf = native(Element.prototype, "children");
+  const htmlStyle = native(HTMLElement.prototype, "style");
+  const styleOf = (node) => node instanceof HTMLElement ? htmlStyle(node) : node.style;
   const scrolls = (node) => ["auto", "scroll"].includes(getComputedStyle(node).overflowY);
   const path = (node) => {
     const nodes = [];
     while (node instanceof Element && node !== document.documentElement) {
       nodes.push(node);
-      node = node.assignedSlot || (node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentNode);
+      const parent = parentOf(node);
+      node = node.assignedSlot || (parent instanceof ShadowRoot ? parent.host : parent);
     }
     return nodes;
   };
   let panel;
   let panelArea = 0;
+  const positions = new Map();
   const roots = [document];
   for (const tree of roots) {
     const elements = document.createNodeIterator(tree, NodeFilter.SHOW_ELEMENT);
     for (let node; (node = elements.nextNode());) {
       if (node.shadowRoot instanceof ShadowRoot) roots.push(node.shadowRoot);
-      if (node === root || node === document.documentElement || hidden(node) <= 1 || !scrolls(node)) continue;
+      if (node === root || node === document.documentElement) continue;
+      // Growing the panel can stretch its neighbors and clamp their scroll positions too.
+      if (node.scrollLeft || node.scrollTop) positions.set(node, {left: node.scrollLeft, top: node.scrollTop});
+      if (hidden(node) <= 1 || !scrolls(node)) continue;
       const box = node.getBoundingClientRect();
       const area = Math.max(0, Math.min(box.right, innerWidth) - Math.max(box.left, 0)) * Math.max(0, Math.min(box.bottom, innerHeight) - Math.max(box.top, 0));
       // Sidebars and widgets stay as they are. Fully transparent menus can cover the screen.
       if (area < innerWidth * innerHeight / 3 || !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
-      // Growing the innermost panel also grows the panels around it.
-      if (panel && (path(panel).includes(node) || (area <= panelArea && !path(node).includes(panel)))) continue;
-      panel = node;
-      panelArea = area;
+      // Growing the innermost panel also grows the panels around it, so compare neighbors with the outermost one.
+      const inside = panel && path(node).includes(panel);
+      const outside = panel && path(panel).includes(node);
+      if (!outside && (inside || area > panelArea)) panel = node;
+      if (inside || outside || panel === node) panelArea = Math.max(panelArea, area);
     }
   }
   if (!panel) return;
 
   const chain = path(panel);
-  const scrollers = new Map(chain.filter(scrolls).map((node) => [node, {left: node.scrollLeft, top: node.scrollTop}]));
+  const scrollers = new Set(chain.filter(scrolls));
+  for (const node of scrollers) positions.set(node, {left: node.scrollLeft, top: node.scrollTop});
   const changes = new Map();
+  let fittedHeight = 0;
   const set = (node, styles) => {
-    if (!changes.has(node)) changes.set(node, {attribute: node.hasAttribute("style"), styles: new Map()});
-    const saved = changes.get(node).styles;
+    if (!changes.has(node)) changes.set(node, {original: node.getAttribute("style"), properties: new Map()});
+    const change = changes.get(node);
+    const style = styleOf(node);
     for (const [name, value] of Object.entries(styles)) {
-      if (!saved.has(name)) saved.set(name, [node.style.getPropertyValue(name), node.style.getPropertyPriority(name)]);
-      node.style.setProperty(name, value, "important");
+      if (!change.properties.has(name)) change.properties.set(name, [style.getPropertyValue(name), style.getPropertyPriority(name)]);
+      style.setProperty(name, value, "important");
     }
+    change.applied = node.getAttribute("style");
   };
-  const undo = () => {
-    for (const [node, {attribute, styles}] of changes) {
-      for (const [name, [value, priority]] of styles) node.style.setProperty(name, value, priority);
-      if (!attribute && node.getAttribute("style") === "") node.removeAttribute("style");
+  const reset = (node, {original, applied, properties}) => {
+    if (node.getAttribute("style") === applied) {
+      // Longhands cannot describe a shorthand that uses var(), so put the whole style back.
+      // Unlike setAttribute, cssText works under a strict Content Security Policy.
+      if (original === null) node.removeAttribute("style");
+      else styleOf(node).cssText = original;
+    } else {
+      // Keep what the page changed during capture.
+      for (const [name, [value, priority]] of properties) styleOf(node).setProperty(name, value, priority);
     }
-    changes.clear();
   };
   // Measure again after lazy or deferred content changes size. Returns whether content is still cut off.
   const fit = () => {
-    undo();
+    for (const [node, change] of changes) reset(node, change);
+    changes.clear();
     for (const node of chain) {
       set(node, {"transition-property": "none"});
       if (scrollers.has(node)) set(node, {"overflow-y": "hidden"});
@@ -112,13 +136,14 @@ export function expandPanel(maxHeight) {
     const html = document.documentElement;
     if (getComputedStyle(html).overflowY !== "visible" || !document.body || getComputedStyle(document.body).overflowY === "visible") set(html, {"overflow-y": "hidden"});
     const before = chain.map(hidden);
-    const children = [...panel.children].flatMap((node) => node instanceof HTMLSlotElement ? node.assignedElements({flatten: true}) : node)
-      .filter((node) => node.style).map((node) => [node, getComputedStyle(node).height]);
+    const children = [...childrenOf(panel)].flatMap((node) => node instanceof HTMLSlotElement ? node.assignedElements({flatten: true}) : node)
+      .filter(styleOf).map((node) => [node, getComputedStyle(node).height]);
     for (const [index, node] of chain.entries()) {
       // Fixed panels neither extend the document nor move with it.
       if (getComputedStyle(node).position === "fixed") {
         const box = node.getBoundingClientRect();
-        set(node, {position: "absolute", isolation: "isolate", width: getComputedStyle(node).width, height: getComputedStyle(node).height, top: "0px", left: "0px", right: "auto", bottom: "auto"});
+        const {width, height} = getComputedStyle(node);
+        set(node, {position: "absolute", isolation: "isolate", width, height, top: "0px", left: "0px", right: "auto", bottom: "auto"});
         const moved = node.getBoundingClientRect();
         set(node, {top: `${box.top - moved.top - window.scrollY}px`, left: `${box.left - moved.left - window.scrollX}px`});
       }
@@ -131,15 +156,23 @@ export function expandPanel(maxHeight) {
         if (getComputedStyle(child).height !== size) set(child, {"transition-property": "none", height: size, "min-height": size, "max-height": size});
       }
     }
+    fittedHeight = panel.scrollHeight;
     return hidden(panel) > 1;
   };
+  // The fixed height hides later growth from the document. A panel at the limit cannot grow further.
+  const grew = () => panel.clientHeight < maxHeight && panel.scrollHeight > fittedHeight + 1;
   const restore = () => {
-    undo();
-    for (const [node, position] of scrollers) node.scrollTo({...position, behavior: "instant"});
+    // A height transition would keep the panel tall for a moment and clamp its scroll position.
+    for (const [node, change] of changes) {
+      reset(node, change);
+      set(node, {"transition-property": "none"});
+    }
+    for (const [node, position] of positions) node.scrollTo({...position, behavior: "instant"});
+    for (const [node, change] of changes) reset(node, change);
     window.removeEventListener("pagehide", restore);
     delete globalThis.pageCopyPanel;
   };
-  globalThis.pageCopyPanel = {fit, restore};
+  globalThis.pageCopyPanel = {fit, grew, restore};
   window.addEventListener("pagehide", restore);
   fit();
 }

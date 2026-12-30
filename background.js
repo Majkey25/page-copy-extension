@@ -118,8 +118,9 @@ async function captureImage(documentId, target, tiled) {
       const after = await captureCommand(target, "Page.getLayoutMetrics");
       const widthAfter = Math.ceil(after.cssContentSize.width * plan.pixelRatio);
       const heightAfter = Math.ceil(after.cssContentSize.height * plan.pixelRatio);
-      if (widthAfter === plan.width && heightAfter === plan.height) return plan;
-      if (attempt === 2 && widthAfter === plan.width && heightAfter > plan.height) return {...plan, warning: "The page kept growing. Captured the area measured at the start of the final attempt; newly added content is outside the image."};
+      const [panel] = await chrome.scripting.executeScript({target: pageTarget, func: () => Boolean(globalThis.pageCopyPanel?.grew())});
+      if (widthAfter === plan.width && heightAfter === plan.height && !panel?.result) return plan;
+      if (attempt === 2 && widthAfter === plan.width && (heightAfter > plan.height || panel?.result)) return {...plan, warning: "The page kept growing. Captured the area measured at the start of the final attempt; newly added content is outside the image."};
     } finally {
       await Promise.all([
         chrome.scripting.removeCSS(style),

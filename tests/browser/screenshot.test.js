@@ -636,6 +636,7 @@ async function scenario(origin, {width = 1200, height = 9831, rtl = false, dpr =
 const marks = '<i id="first"></i><img id="lazy" loading="lazy" src="/lazy.svg?panel"><i id="last"></i>';
 const panelStyle = `<!doctype html><meta charset="utf-8"><title>Panel</title><style>
   * { box-sizing: border-box; }
+  html { --scroll: auto; --motion: all 300ms; }
   html, body { height: 100%; margin: 0; }
   aside { width: 200px; background: rgb(240, 200, 40); }
   header, footer { height: 60px; flex: none; background: rgb(220, 30, 30); }
@@ -648,14 +649,17 @@ const panelStyle = `<!doctype html><meta charset="utf-8"><title>Panel</title><st
 </style>`;
 const panels = {
   flex: `${panelStyle}<body style="display:flex;overflow:hidden"><aside></aside><div style="flex:1;display:flex;flex-direction:column;min-height:0">
-    <header></header><main id="panel" style="flex:1 1 0;min-height:0"><div class="content">${marks}</div></main><footer></footer></div></body>`,
+    <header></header><main id="panel" style="flex:1 1 0;min-height:0;overflow:var(--scroll);transition:var(--motion)"><div class="content">${marks}</div></main><footer></footer></div></body>`,
   grid: `${panelStyle}<body style="overflow:hidden"><div style="height:100vh;display:grid;grid-template:60px minmax(0,1fr) / 200px 1fr"><header style="grid-column:1/3"></header>
-    <aside style="overflow:auto"><div style="height:5000px"></div></aside><main id="panel"><div class="content">${marks}</div></main></div></body>`,
+    <aside style="overflow:auto"><div style="height:1600px"></div></aside><main id="panel"><div class="content">${marks}</div></main></div></body>`,
   fixed: `${panelStyle}<body style="position:relative;margin:20px"><div style="position:fixed;inset:0;display:flex"><main id="panel" style="flex:1"><div class="content">${marks}</div></main></div></body>`,
   body: `${panelStyle}<style>html { overflow: hidden; } body { overflow: auto; }</style><body id="panel"><div class="content">${marks}</div></body>`,
   quirks: `${panelStyle.replace("<!doctype html>", "")}<body style="overflow:hidden"><main id="panel" style="height:100%"><div class="content">${marks}</div></main></body>`,
   document: `${panelStyle}<body style="height:auto"><div class="content">${marks}</div><div id="panel" style="height:100px"><div style="height:5000px"></div></div></body>`,
-  nested: `${panelStyle}<body style="overflow:hidden"><div id="outer" style="height:100vh;overflow:auto"><header></header><main id="panel" style="height:calc(100vh - 40px)"><div class="content">${marks}</div></main></div></body>`,
+  nested: `${panelStyle}<body style="overflow:hidden"><form style="height:100vh;overflow:auto;margin:0"><input name="style" hidden><header></header><main id="panel" style="height:calc(100vh - 40px)"><div class="content">${marks}</div></main></form></body>`,
+  neighbor: `${panelStyle}<body style="display:flex;overflow:hidden"><main id="panel" style="width:60%"><pre style="height:420px;margin:0;overflow:auto"><div style="height:700px"></div></pre><div class="content">${marks}</div></main>
+    <nav style="width:40%;overflow:auto"><div style="height:1200px"></div></nav></body>`,
+  growing: `${panelStyle}<body><main id="panel" style="height:100vh"><div class="content">${marks}</div></main></body>`,
   snap: `${panelStyle}<style>section { position: relative; height: 100%; } section > * { position: absolute; left: 0; width: 100px; height: 40px; }</style>
     <body><main id="panel" style="height:100vh;scroll-snap-type:y proximity;scroll-behavior:smooth;transition:all 1s"><section><i id="first"></i></section><section></section>
     <section><img id="lazy" style="top:0" loading="lazy" src="/lazy.svg?panel"></section><section><i id="last"></i></section></main></body>`,
@@ -774,20 +778,36 @@ for (const name of Object.keys(panels)) test(`PNG includes everything inside a s
     await source.goto(`${origin}/panel/${name}`);
     const state = () => source.evaluate(() => {
       const panel = document.querySelector("#panel") || document.querySelector("app-shell").shadowRoot.querySelector("#panel");
+      const {get} = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "style");
+      const style = (node) => node.hasAttribute("style") ? get.call(node).cssText : null;
       const styles = [];
-      for (let node = panel; node; node = node.parentElement || node.getRootNode().host) styles.push(node.hasAttribute("style") && node.style.cssText);
-      return {top: panel.scrollTop, scrolls: panel.scrollHeight > panel.clientHeight, styles, children: [...panel.children].map((node) => node.hasAttribute("style") && node.style.cssText)};
+      for (let node = panel; node; node = node.parentElement || node.getRootNode().host) styles.push(style(node));
+      return {top: panel.scrollTop, sidebar: document.querySelector("aside")?.scrollTop, scrolls: panel.scrollHeight > panel.clientHeight, styles, children: [...panel.children].map(style)};
     });
     // Read where every mark appears when the user scrolls to it.
-    const expected = await source.evaluate(async () => {
+    const expected = await source.evaluate(async (top) => {
       const panel = document.querySelector("#panel") || document.querySelector("app-shell").shadowRoot.querySelector("#panel");
       const offset = (id) => document.getElementById(id).getBoundingClientRect().top;
       const start = offset("first");
       const result = {first: start, lazy: offset("lazy"), last: offset("last"), left: document.getElementById("first").getBoundingClientRect().left};
-      panel.scrollTo({top: 300, behavior: "instant"});
+      panel.scrollTo({top, behavior: "instant"});
+      document.querySelector("aside")?.scrollTo(0, 500);
       return result;
-    });
+    }, name === "neighbor" ? 0 : 300);
     const before = await state();
+    if (name === "grid") assert.equal(before.sidebar, 500);
+    if (name === "growing") await worker.evaluate(() => {
+      const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+      let grown = false;
+      chrome.debugger.sendCommand = async (target, method, params) => {
+        const result = await send(target, method, params);
+        if (method === "Page.captureScreenshot" && !grown) {
+          grown = true;
+          await chrome.scripting.executeScript({target, func: () => { document.styleSheets[0].insertRule(".content { height: 4000px !important; }"); }});
+        }
+        return result;
+      };
+    });
     popup = await openPopup(context, source, worker.url().split("/")[2]);
     if (name === "flex") {
       const protocol = await context.browser().newBrowserCDPSession();
@@ -821,6 +841,10 @@ for (const name of Object.keys(panels)) test(`PNG includes everything inside a s
     });
     // Deferred sections reach their real size only while they are captured.
     if (name === "deferred") Object.assign(expected, {first: 1200, lazy: 3200, last: 4160});
+    // The panel grows by 1,000 px after the first tile, so the capture must start again.
+    if (name === "growing") expected.last = 3960;
+    // The nested code block opens before the main content.
+    if (name === "neighbor") for (const mark of ["first", "lazy", "last"]) expected[mark] += 280;
     // Four sections stay one screen tall. The debugger banner shortens that screen during capture.
     if (name === "snap") {
       assert.ok(image.height > 4 * 600 && image.height < 4 * 800, JSON.stringify(image));

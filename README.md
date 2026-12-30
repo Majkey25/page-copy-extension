@@ -112,7 +112,7 @@ flowchart TD
     Growth -->|No| Fail["Report a layout change"]
 ```
 
-Many web apps keep the document one screen tall and scroll their main panel. If the document itself scrolls by less than half a screen, Page Copy finds the largest visible scrolling panel that covers at least a third of the window. It grows that panel to its full height, up to 100,000 CSS pixels, while it takes the screenshot. Then it restores the panel's styles and scroll position. HTML, MHTML, PDF, and other formats keep the original layout.
+Many web apps keep the document one screen tall and scroll their main panel. If the document itself scrolls by less than a quarter of a screen, Page Copy finds the largest visible scrolling panel that covers at least a third of the window. It grows that panel to its full height, up to 100,000 CSS pixels, while it takes the screenshot. Then it restores the panel's styles and scroll position. HTML, MHTML, PDF, and other formats keep the original layout.
 
 [Capture code](capture.js) works with tiles. A width change can reflow every line of text, so joining regions from different widths could silently duplicate or omit content.
 
